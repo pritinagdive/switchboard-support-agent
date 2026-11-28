@@ -124,7 +124,9 @@ in-scope  (24): hit@1 75% · hit@4 96% · answered (not escalated) 92% · mean c
 out-scope (10): escalated 100%                                         · mean conf 0.102
 ```
 
-The two in-scope questions that got escalated retrieved the right document but scored just under the threshold. That is the safe way to fail. *Caveat:* this is a small development set, and I tuned the synonym map while looking at it. Treat these numbers as a smoke test, not a benchmark.
+The two in-scope questions that got escalated retrieved the right document but scored just under the threshold. That is the safe way to fail.
+
+**Held-out check (`npm run eval:holdout`).** These 18 questions were written *after* tuning and were never used to adjust anything. On them the numbers drop: hit@1 **58%**, hit@4 **83%**, in-scope answered **67%**, out-of-scope escalated **67%**. The development numbers above are optimistic: the synonym map was tuned while looking at them. The two out-of-scope questions that weren't escalated ("integrate Salesforce", "legal advice") matched the support-scope document, which says neither is covered. Claude declines correctly from that source, but the offline engine quotes it anyway. Next steps: real embeddings, a reranker, and a labelled set of about 200 questions with chunk-level labels.
 
 ---
 
@@ -139,6 +141,13 @@ The two in-scope questions that got escalated retrieved the right document but s
 | `search_policies(query)` | – | Hybrid RAG with tier filter. Returns `[S#]` sources, confidence and guidance. |
 | `execute_action(action, params, customer_confirmed)` | verified + subscription + contract | `customer_confirmed=false` returns a **dry-run preview** with exact amounts. The policy engine enforces windows, limits ($2,500 refund cap, 25% credit cap) and contract state. |
 | `escalate_to_human(queue, reason, summary)` | – | Creates a ticket with a summary. Never fault-injected. |
+
+### Safety guards (enforced in code, covered by `npm test`)
+
+- **Server-enforced confirmation.** `execute_action(customer_confirmed=true)` only runs if three things hold. A dry-run preview created a pending action for *that* action. The confirmation arrives in a **later caller turn** than the preview. The caller's own latest message is an explicit yes. The executed parameters are the **server-stored preview values**, never the model's arguments, so an inflated amount in the tool call is ignored. Previews expire after 10 minutes.
+- **Idempotent, never-retried writes.** Mutating tools run once per call: no automatic retry, because a retry after a timeout could repeat the side effect. Each confirmed action carries an idempotency key, and a duplicate confirmation replays the stored result instead of executing again.
+- **Per-account lockout.** Five failed PIN attempts lock the *email* for 15 minutes, stored in Postgres. Starting new sessions doesn't reset the count. The lockout applies whether or not the email exists, so it can't be used to find out which emails are customers.
+- **Secrets never reach storage or the model.** Support PINs and card-like numbers are redacted from the caller's message on arrival (`[PIN redacted]`), before session history, traces, the router or the agent see it. The PIN lives only in turn-local memory. The model calls `verify_identity` with `pin: "PROVIDED"` and the server substitutes the real value, so a PIN typed into the tool call by the model is ignored.
 
 The model proposes and the code disposes. Preconditions throw typed `PreconditionError`s, which go back to the model as `is_error` tool results so it can recover (for example, call `get_subscription` first). Every tool input is validated with zod **before** it runs. That matters because tools use `eager_input_streaming`, and with it the API no longer validates inputs.
 
@@ -157,7 +166,7 @@ The model proposes and the code disposes. Preconditions throw typed `Preconditio
 
 | Failure | Detection | Response |
 |---|---|---|
-| Tool error or timeout | 2.5 s timeout per call | 3 attempts with jittered exponential backoff. `tool` events stream every retry. |
+| Tool error or timeout | 2.5 s timeout per call | Reads: 3 attempts with jittered exponential backoff, and `tool` events stream every retry. Writes: one attempt plus an idempotency key, never auto-retried. |
 | Tool keeps failing | 3 failed calls | Circuit opens for 20 s and calls fail fast. The model gets `TOOL_UNAVAILABLE` plus guidance and escalates. A `degraded` banner appears in the UI. |
 | Claude timeout or connection error | `APIConnectionTimeoutError` / `APIConnectionError` | The SDK retries once. After that the **fallback planner finishes the same turn** with the same tools and guards. |
 | Rate limit / overload | `RateLimitError` / `InternalServerError` (typed SDK errors, never string matching) | Same handover. The router falls back to heuristics. |
@@ -212,7 +221,8 @@ npm run dev                   # http://localhost:3000
 - With **no env vars**, everything runs in-process: memory vector store, deterministic engine.
 - Adding **`DATABASE_URL`** (Postgres with pgvector, e.g. Neon) creates the schema and builds the index automatically on the first request. `npm run ingest` does it ahead of time.
 - Adding **`ANTHROPIC_API_KEY`** turns on the Claude agent, router and judge.
-- `npm run eval` runs the retrieval and escalation eval.
+- `npm run eval` runs the retrieval and escalation eval (development set). `npm run eval:holdout` runs the held-out set.
+- `npm test` runs the safety regression tests (confirmation, idempotency, lockout, redaction). They need no network or database.
 
 ### Deploying (Vercel)
 
@@ -230,5 +240,7 @@ lib/server/memory/            session store (Postgres JSONB, memory fallback)
 lib/client/                   useAgent (SSE reducer), useVoice (STT, TTS, barge-in)
 components/                   Console, Ledger, VoiceDeck, Instruments, Rail
 knowledge/                    12 policy docs (Markdown + front-matter tier tags)
-scripts/                      ingest, eval
+lib/server/security/          PIN/card redaction, per-account lockout
+scripts/                      ingest, eval, held-out eval
+tests/                        safety regression tests
 ```

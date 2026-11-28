@@ -9,7 +9,9 @@
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "ingest": "tsx --env-file-if-exists=.env.local scripts/ingest.mts",
-    "eval": "tsx --env-file-if-exists=.env.local scripts/eval.mts"
+    "eval": "tsx --env-file-if-exists=.env.local scripts/eval.mts",
+    "test": "tsx --test tests/*.test.mts",
+    "eval:holdout": "tsx --env-file-if-exists=.env.local scripts/holdout.mts"
   },
   "engines": {
     "node": ">=22"

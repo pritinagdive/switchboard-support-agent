@@ -225,11 +225,14 @@ export function useAgent(opts: { onToken?: (t: string) => void; onTurnEnd?: (t: 
 
   const reset = useCallback(async () => {
     interrupt();
-    if (sessionId.current) await fetch(`/api/session?id=${sessionId.current}`, { method: "DELETE" }).catch(() => {});
+    // switch to the new session synchronously so a message sent right away can't
+    // land in the old one; delete the old session in the background
+    const old = sessionId.current;
     const id = `sb_${newId()}`;
     localStorage.setItem("switchboard.session", id);
     sessionId.current = id;
     dispatch({ t: "reset" });
+    if (old) void fetch(`/api/session?id=${old}`, { method: "DELETE" }).catch(() => {});
   }, [interrupt]);
 
   return { ...state, send, interrupt, reset, sessionId };

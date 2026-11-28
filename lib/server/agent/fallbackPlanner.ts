@@ -2,6 +2,7 @@ import type { SessionState } from "../memory/sessionStore";
 import type { Route } from "./router";
 import type { ToolContext } from "../tools/registry";
 import { terms } from "../rag/text";
+import { AFFIRMATIVE } from "../security/redact";
 
 // Deterministic planner: the same tool chain, the same guards and the same RAG,
 // with templated / extractive language instead of an LLM. It runs when there is
@@ -21,8 +22,7 @@ interface PlannerIO {
 }
 
 const EMAIL = /[\w.+-]+@[\w-]+(\.[\w-]+)+/;
-const PIN = /\b(\d{4})\b/;
-const YES = /^(yes|yeah|yep|yup|sure|confirm(ed)?|go ahead|do it|please do|ok(ay)?|sounds good|that'?s fine)\b/i;
+const YES = AFFIRMATIVE;
 const NO = /^(no|nope|don'?t|cancel that|stop|never ?mind)\b/i;
 
 type ActionKey = "issue_refund" | "apply_service_credit" | "retry_payment" | "reset_mfa" | "change_seats" | "upgrade_plan" | "cancel_subscription" | "schedule_callback";
@@ -113,7 +113,7 @@ export async function runFallbackPlanner(io: PlannerIO) {
     if (action) session.openRequest = action;
     if (!session.customer) {
       const email = message.match(EMAIL)?.[0] ?? findInHistory(session, EMAIL);
-      const pin = message.replace(EMAIL, "").match(PIN)?.[1];
+      const pin = io.ctx.secrets.pin;
       if (!email || !pin) {
         return say(
           voice
@@ -121,10 +121,13 @@ export async function runFallbackPlanner(io: PlannerIO) {
             : "I can help with that. To verify it's you, please share the **email on your account** and your **4-digit support PIN** (Settings › Security). I'll never ask for your password.",
         );
       }
-      const v = await callTool("verify_identity", { email, pin });
+      const v = await callTool("verify_identity", { email, pin: "PROVIDED" });
       if (!v.ok) return say("I couldn't reach our identity service just now. Let me escalate so a specialist can verify you.");
       if (!v.value.verified) {
-        if (v.value.locked) return say("For your security I can't try more PINs right now. I'll route this to our security team.");
+        if (v.value.locked) {
+          await callTool("escalate_to_human", { queue: "security", reason: "Verification locked after repeated failures", summary: `Repeated failed verification for ${email}.` });
+          return say("For your security, verification on this account is locked for a while after several failed attempts. I've passed this to our security team.");
+        }
         return say(`That email and PIN don't match our records (${v.value.attemptsLeft} attempts left). Could you double-check them?`);
       }
     }

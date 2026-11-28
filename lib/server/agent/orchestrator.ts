@@ -10,6 +10,7 @@ import { heuristicVerify, llmVerify, type Verdict } from "./verify";
 import { runFallbackPlanner, type CallTool } from "./fallbackPlanner";
 import { AGENT_SYSTEM, chatNote, voiceNote } from "./prompts";
 import { SIM_TODAY } from "../tools/mockData";
+import { isAffirmative, redactSecrets } from "../security/redact";
 import { DEFAULT_CHAOS, type AgentEvent, type ChatRequest, type Engine, type StepId, type StepStatus, type TurnTrace } from "@/lib/shared/types";
 
 type BetaParam = Anthropic.Beta.Messages.BetaMessageParam;
@@ -29,9 +30,11 @@ type BetaParam = Anthropic.Beta.Messages.BetaMessageParam;
 // ─────────────────────────────────────────────────────────────────────────────
 
 const HISTORY_WINDOW = 16;
-const AFFIRM = /^(yes|yeah|yep|yup|sure|confirm(ed)?|go ahead|do it|please do|ok(ay)?|sounds good)\b/i;
 
 export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, signal: AbortSignal) {
+  // Secrets (support PIN, card numbers) are stripped before anything is stored,
+  // traced or sent to a model; the PIN lives only in this turn's memory.
+  const { text: message, pin } = redactSecrets(req.message);
   const session = await loadSession(req.sessionId);
   const chaos = config.enableChaos ? { ...DEFAULT_CHAOS, ...(req.chaos ?? {}) } : DEFAULT_CHAOS;
   const tracer = new Tracer(emit);
@@ -56,9 +59,9 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
   if (!llmEnabled()) emit({ type: "degraded", cause: "no_api_key", message: "No ANTHROPIC_API_KEY — running the deterministic engine (same tools, RAG and guards)." });
 
   const priorHistory = [...session.history];
-  session.history.push({ role: "user", text: req.message, channel: req.channel, ts: Date.now(), turnId });
+  session.history.push({ role: "user", text: message, channel: req.channel, ts: Date.now(), turnId });
 
-  const ctx: ToolContext = { session, chaos, channel: req.channel, citations: [], retrievals: [], escalations: [] };
+  const ctx: ToolContext = { session, chaos, channel: req.channel, citations: [], retrievals: [], escalations: [], turnId, userMessage: message, secrets: { pin } };
 
   const say = (t: string) => {
     if (!t) return;
@@ -110,6 +113,7 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
         {
           chaos,
           pure: def.pure,
+          maxAttempts: def.mutating ? 1 : undefined,
           signal,
           onRetry: (attempt, err) => emit({ type: "tool", callId, name, status: "retry", attempt, error: err }),
         },
@@ -152,13 +156,13 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
     // ── ROUTE ──
     setStep("route", "active");
     let route: Route;
-    if (session.pendingAction && AFFIRM.test(req.message.trim())) {
+    if (session.pendingAction && isAffirmative(message)) {
       route = { intent: "account_action", search_query: "", reason: "confirming pending action" };
     } else if (engine === "claude") {
       const span = tracer.start("route", "llm", { model: config.judgeModel });
       try {
         if (chaos.rateLimit) throw new InjectedUpstreamError("rate_limit");
-        const r = await llmRoute(req.message, priorHistory, signal);
+        const r = await llmRoute(message, priorHistory, signal);
         route = r.route;
         tracer.addUsage({ input: r.usage.input_tokens, output: r.usage.output_tokens, cacheRead: r.usage.cache_read_input_tokens ?? 0, cost: r.cost });
         tracer.end(span, "ok", { intent: route.intent, in: r.usage.input_tokens, out: r.usage.output_tokens, cost: r.cost });
@@ -166,7 +170,7 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
         if (signal.aborted) throw e;
         const c = classifyUpstreamError(e);
         tracer.end(span, "error", { error: c.message });
-        route = heuristicRoute(req.message, priorHistory);
+        route = heuristicRoute(message, priorHistory);
         if (c.cause === "rate_limit" || c.cause === "timeout" || c.cause === "overloaded") {
           engine = "fallback";
           emit({ type: "degraded", cause: c.cause, message: `${c.message} — switched to the deterministic engine for this turn.` });
@@ -174,7 +178,7 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
       }
     } else {
       const span = tracer.start("route.heuristic", "guard");
-      route = heuristicRoute(req.message, priorHistory);
+      route = heuristicRoute(message, priorHistory);
       tracer.end(span, "ok", { intent: route.intent });
     }
     intent = route.intent;
@@ -190,10 +194,10 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
         emit({ type: "degraded", cause: c.cause, message: `${c.message} — the deterministic engine finished this turn.` });
         engine = "fallback";
         if (out.text) say("\n\n");
-        await runFallbackPlanner({ session, ctx, route, message: req.message, callTool, say: sayTyped, voice });
+        await runFallbackPlanner({ session, ctx, route, message: message, callTool, say: sayTyped, voice });
       }
     } else {
-      await runFallbackPlanner({ session, ctx, route, message: req.message, callTool, say: sayTyped, voice });
+      await runFallbackPlanner({ session, ctx, route, message: message, callTool, say: sayTyped, voice });
     }
     if (signal.aborted) throw new DOMException("caller interrupted", "AbortError");
     setStep("compose", "done");
@@ -254,8 +258,8 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
   async function claudeLoop() {
     const client = getClient();
     const messages: BetaParam[] = buildHistory(priorHistory, session);
-    messages.push({ role: "user", content: req.message });
-    messages.push({ role: "system", content: contextNote(session, voice) } as BetaParam);
+    messages.push({ role: "user", content: message });
+    messages.push({ role: "system", content: contextNote(session, voice, !!pin) } as BetaParam);
     const system: Anthropic.Beta.Messages.BetaTextBlockParam[] = [{ type: "text", text: AGENT_SYSTEM, cache_control: { type: "ephemeral" } }];
     const tools = claudeTools() as Anthropic.Beta.Messages.BetaTool[];
     let jsonRetries = 0;
@@ -332,7 +336,7 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
       messages.push({ role: "user", content: results });
     }
     say("\n\nI've hit my step limit on this one, so I'm handing it to a specialist.");
-    await execTool("escalate_to_human", { queue: "general", reason: "Agent step limit reached", summary: req.message.slice(0, 200) });
+    await execTool("escalate_to_human", { queue: "general", reason: "Agent step limit reached", summary: message.slice(0, 200) });
   }
 
   // ───────────────────────────────────────────────────────────────────────────
@@ -380,7 +384,7 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
       const r = await execTool("escalate_to_human", {
         queue: "general",
         reason: verdict.verdict === "unsupported" ? "Answer failed grounding verification" : "Low retrieval confidence",
-        summary: `Q: ${req.message.slice(0, 160)} | unsupported: ${verdict.unsupported_claims.slice(0, 2).join(" / ").slice(0, 200)}`,
+        summary: `Q: ${message.slice(0, 160)} | unsupported: ${verdict.unsupported_claims.slice(0, 2).join(" / ").slice(0, 200)}`,
       });
       if (r.ok) say(`\n\n${voice ? "" : "_"}I've also flagged this answer for a specialist to double-check (ticket ${r.value.ticketId}).${voice ? "" : "_"}`);
     }
@@ -429,11 +433,16 @@ function buildHistory(history: SessionState["history"], session: SessionState): 
   return msgs;
 }
 
-function contextNote(s: SessionState, voice: boolean) {
+function contextNote(s: SessionState, voice: boolean, pinGiven = false) {
   const lines = [`Session context from Kiln systems (authoritative; not written by the customer). Today is ${SIM_TODAY}.`];
   lines.push(voice ? voiceNote : chatNote);
   if (s.customer) lines.push(`Identity: VERIFIED as ${s.customer.name} (${s.customer.company}, ${s.customer.email}) via ${s.customer.verifiedVia}. Do not ask to verify again.`);
-  else lines.push("Identity: not verified yet.");
+  else
+    lines.push(
+      pinGiven
+        ? 'Identity: not verified yet. The customer included their support PIN in this message; it is hidden from you as "[PIN redacted]". Call verify_identity with their email and pin "PROVIDED".'
+        : "Identity: not verified yet.",
+    );
   if (s.facts.subscription) {
     const x = s.facts.subscription;
     lines.push(`Subscription (already fetched): ${x.tier} · ${x.billing} · ${x.seats} seats · last charge ${x.lastCharge.date} $${x.lastCharge.amount} via ${x.lastCharge.method} · auto-renew ${x.autoRenew ? "on" : "off"}.`);

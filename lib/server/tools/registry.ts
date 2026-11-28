@@ -4,6 +4,8 @@ import { retrieve, type RetrievalResult } from "../rag/retrieve";
 import { CONTRACTS, CUSTOMERS, SIM_TODAY, SUBSCRIPTIONS, daysBetween } from "./mockData";
 import type { SessionState } from "../memory/sessionStore";
 import type { Channel, Citation, ChaosSettings } from "@/lib/shared/types";
+import { isAffirmative } from "../security/redact";
+import { clearFailures, lockState, recordFailure, MAX_FAILURES } from "../security/lockout";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Tool registry. Each tool has: a JSON schema for Claude, a zod schema we
@@ -18,7 +20,14 @@ export interface ToolContext {
   citations: Citation[];
   retrievals: RetrievalResult[];
   escalations: { ticketId: string; queue: string; reason: string }[];
+  /** current turn id and the caller's own (redacted) latest message */
+  turnId: string;
+  userMessage: string;
+  /** turn-local secrets (never persisted, never sent to a model) */
+  secrets: { pin?: string };
 }
+
+const PENDING_TTL_MS = 10 * 60_000;
 
 export class PreconditionError extends Error {
   constructor(
@@ -193,6 +202,8 @@ export interface ToolDef {
   zod: z.ZodType<Record<string, unknown>>;
   /** pure tools (local lookups) are never fault-injected */
   pure?: boolean;
+  /** tools with side effects: executed at most once per call, never auto-retried */
+  mutating?: boolean;
   run: (input: Record<string, unknown>, ctx: ToolContext) => Promise<unknown>;
 }
 
@@ -204,24 +215,31 @@ export const TOOLS: ToolDef[] = [
     name: "verify_identity",
     label: "Verify identity",
     description:
-      "Verify the caller with their account email and 4-digit support PIN. Required before any account-specific tool. Never ask for passwords or card numbers.",
+      "Verify the caller with their account email and 4-digit support PIN. Required before any account-specific tool. Never ask for passwords or card numbers. The PIN is redacted from your view: when the customer has given it, pass pin \"PROVIDED\" and the server supplies the real value.",
     input_schema: {
       type: "object",
-      properties: { email: { type: "string" }, pin: { type: "string", description: "4-digit support PIN" } },
+      properties: { email: { type: "string" }, pin: { type: "string", description: 'Always "PROVIDED" — the server substitutes the PIN the customer gave' } },
       required: ["email", "pin"],
       additionalProperties: false,
     },
-    zod: z.object({ email: z.string().min(3), pin: z.string().min(4).max(8) }),
+    zod: z.object({ email: z.string().min(3), pin: z.string().min(1).max(20) }),
     async run(input, ctx) {
       const email = String(input.email).trim().toLowerCase();
-      const pin = String(input.pin).replace(/\D/g, "");
-      if (ctx.session.verifyAttempts >= 3)
-        return { verified: false, locked: true, message: "Too many failed attempts. Escalate to the security queue." };
+      // The real PIN only ever comes from the caller's own message this turn.
+      const pin = ctx.secrets.pin;
+      if (!pin) return { verified: false, needsPin: true, message: "No PIN was provided in the customer's latest message. Ask them for their 4-digit support PIN." };
+      const lock = await lockState(email);
+      if (lock.locked || ctx.session.verifyAttempts >= MAX_FAILURES)
+        return { verified: false, locked: true, message: `Verification is locked for this account for ${lock.minutesLeft || 15} minutes after repeated failures. Escalate to the security queue.` };
       const c = CUSTOMERS.find((x) => x.email === email && x.pin === pin);
       if (!c) {
         ctx.session.verifyAttempts += 1;
-        return { verified: false, attemptsLeft: 3 - ctx.session.verifyAttempts, message: "Email and PIN do not match. Do not reveal which one is wrong." };
+        const f = await recordFailure(email);
+        return f.locked
+          ? { verified: false, locked: true, message: "Too many failed attempts; verification for this account is locked. Escalate to the security queue." }
+          : { verified: false, attemptsLeft: f.attemptsLeft, message: "Email and PIN do not match. Do not reveal which one is wrong." };
       }
+      await clearFailures(email);
       ctx.session.verifyAttempts = 0;
       ctx.session.customer = { customerId: c.id, id: c.id, name: c.name, email: c.email, company: c.company, verifiedVia: ctx.channel };
       return { verified: true, customer: { name: c.name, company: c.company, role: c.role } };
@@ -297,7 +315,7 @@ export const TOOLS: ToolDef[] = [
     name: "execute_action",
     label: "Execute action",
     description:
-      "Execute an account action for the verified customer. Requires verify_identity, get_subscription and get_contract_status in this session, and the customer's explicit confirmation of the exact action and amount (set customer_confirmed=true only after they said yes). Policy limits are enforced server-side; a needs_escalation result means call escalate_to_human.",
+      "Execute an account action for the verified customer. Two steps: first call with customer_confirmed=false to get a server-computed preview, tell the customer exactly what will happen and ask them to confirm; then, in a LATER turn after the customer says yes, call again with customer_confirmed=true (the server executes the previewed parameters and checks the customer's reply itself). Requires verify_identity, get_subscription and get_contract_status. A needs_escalation result means call escalate_to_human.",
     input_schema: {
       type: "object",
       properties: {
@@ -313,6 +331,7 @@ export const TOOLS: ToolDef[] = [
       additionalProperties: false,
     },
     zod: z.object({ action: z.enum(ACTIONS), params: z.record(z.string(), z.unknown()), customer_confirmed: z.boolean() }),
+    mutating: true,
     async run(input, ctx) {
       requireVerified(ctx);
       const missing = [
@@ -328,7 +347,14 @@ export const TOOLS: ToolDef[] = [
         const shadow: ToolContext = { ...ctx, session: structuredClone(ctx.session) };
         const preview = runAction(shadow, action, params);
         if (preview.status === "completed") {
-          ctx.session.pendingAction = { action, params: { ...params, amount: preview.amount ?? params.amount }, summary: preview.message };
+          ctx.session.pendingAction = {
+            action,
+            params: { ...params, amount: preview.amount ?? params.amount },
+            summary: preview.message,
+            createdAt: Date.now(),
+            turnId: ctx.turnId,
+            idempotencyKey: `${ctx.session.id}:${action}:${Date.now().toString(36)}`,
+          };
           return {
             status: "awaiting_confirmation",
             preview: { if_confirmed_i_will: preview.proposal ?? preview.message, amount: preview.amount, policy: preview.policy },
@@ -337,8 +363,27 @@ export const TOOLS: ToolDef[] = [
         }
         return preview; // denied / needs_escalation: nothing to confirm
       }
+      // ── confirmation is enforced by the server, not taken on the model's word ──
+      const p = ctx.session.pendingAction;
+      if (!p)
+        throw new PreconditionError("NO_PENDING_ACTION", "Nothing has been previewed. Call execute_action with customer_confirmed=false, show the customer the preview and wait for their yes.");
+      if (p.action !== action)
+        throw new PreconditionError("CONFIRMATION_MISMATCH", `The customer was shown a preview for ${p.action}, not ${action}. Preview the new action first.`);
+      if (Date.now() - p.createdAt > PENDING_TTL_MS) {
+        ctx.session.pendingAction = undefined;
+        throw new PreconditionError("CONFIRMATION_EXPIRED", "The preview expired. Preview the action again and ask the customer to confirm.");
+      }
+      if (p.turnId === ctx.turnId || !isAffirmative(ctx.userMessage))
+        throw new PreconditionError("CONFIRMATION_REQUIRED", "The customer has not confirmed in their own latest message. Ask them to confirm the previewed action and stop.");
+      // idempotency: a duplicate confirmation replays the stored result instead of executing again
+      const done = (ctx.session.idempotency ??= {});
+      if (done[p.idempotencyKey]) return { ...(done[p.idempotencyKey] as object), replayed: true };
+      const result = runAction(ctx, p.action, p.params); // server-stored params, not model input
+      done[p.idempotencyKey] = result;
+      const keys = Object.keys(done);
+      if (keys.length > 50) delete done[keys[0]];
       ctx.session.pendingAction = undefined;
-      return runAction(ctx, action, params);
+      return { ...result, idempotencyKey: p.idempotencyKey };
     },
   },
   {
@@ -358,6 +403,7 @@ export const TOOLS: ToolDef[] = [
     },
     zod: z.object({ queue: z.enum(QUEUES), reason: z.string(), summary: z.string() }),
     pure: true,
+    mutating: true,
     async run(input, ctx) {
       const queue = String(input.queue);
       const id = ticketId("ESC");

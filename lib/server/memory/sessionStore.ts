@@ -8,8 +8,14 @@ import type { MockContract, MockSubscription } from "../tools/mockData";
 
 export interface PendingAction {
   action: string;
+  /** server-computed parameters from the dry run; the confirmed action uses these, never model input */
   params: Record<string, unknown>;
   summary: string;
+  createdAt: number;
+  /** turn that produced the preview; confirmation must come in a later caller turn */
+  turnId: string;
+  /** passed to the (real) backend so a retried or duplicated confirmation can't execute twice */
+  idempotencyKey: string;
 }
 
 export interface SessionState {
@@ -31,6 +37,8 @@ export interface SessionState {
   history: HistoryItem[];
   tickets: { id: string; queue: string; reason: string; ts: number }[];
   actions: { id: string; action: string; status: string; ts: number }[];
+  /** results of executed actions by idempotency key (replayed instead of re-executed) */
+  idempotency?: Record<string, unknown>;
   /** rolling summary of turns that fell out of the LLM window */
   summary?: string;
   totals: TurnMetrics & { turns: number };

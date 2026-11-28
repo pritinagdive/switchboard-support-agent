@@ -36,7 +36,7 @@ export function breakerState(name: string) {
 export async function callWithResilience<T>(
   name: string,
   fn: () => Promise<T>,
-  opts: { chaos: ChaosSettings; onRetry?: (attempt: number, err: string) => void; signal?: AbortSignal; pure?: boolean },
+  opts: { chaos: ChaosSettings; onRetry?: (attempt: number, err: string) => void; signal?: AbortSignal; pure?: boolean; maxAttempts?: number },
 ): Promise<{ value: T; attempts: number }> {
   const b = breakers.get(name) ?? { failures: 0, openUntil: 0 };
   breakers.set(name, b);
@@ -45,7 +45,10 @@ export async function callWithResilience<T>(
   }
 
   let lastErr: ToolFailure | null = null;
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+  // Writes are never retried automatically: if a call times out after the side
+  // effect happened, a retry would execute it twice. They rely on idempotency keys.
+  const maxAttempts = opts.maxAttempts ?? MAX_ATTEMPTS;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (opts.signal?.aborted) throw new ToolFailure("aborted", "fatal");
     try {
       const value = await withTimeout(async () => {
@@ -61,7 +64,7 @@ export async function callWithResilience<T>(
     } catch (e) {
       lastErr = e instanceof ToolFailure ? e : new ToolFailure((e as Error).message, "transient");
       if (lastErr.kind === "fatal") throw lastErr;
-      if (attempt < MAX_ATTEMPTS) {
+      if (attempt < maxAttempts) {
         opts.onRetry?.(attempt, lastErr.message);
         await sleep(120 * 2 ** (attempt - 1) + Math.random() * 80);
       }

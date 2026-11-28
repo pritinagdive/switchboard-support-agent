@@ -50,6 +50,12 @@ create index if not exists kb3_tsv_idx on kb_chunks_v3 using gin (tsv);
 create index if not exists kb3_tier_idx on kb_chunks_v3 (tier);
 create index if not exists kb3_embedding_idx on kb_chunks_v3 using hnsw (embedding vector_cosine_ops);
 create table if not exists kb_meta (key text primary key, value text not null);
+create table if not exists verify_lockouts (
+  email text primary key,
+  failures int not null,
+  locked_until timestamptz,
+  updated_at timestamptz not null default now()
+);
 create table if not exists support_sessions (
   id text primary key,
   data jsonb not null,
