@@ -113,6 +113,20 @@ confidence = 0.45 · denseNorm   – best cosine, calibrated per embedder (lo/hi
 
 The thresholds can be set with `CONFIDENCE_ANSWER` and `CONFIDENCE_ESCALATE`. The `search_policies` tool returns the band *and* plain-language guidance to the model (for example "LOW CONFIDENCE: do not guess…"). The orchestrator also enforces escalation in code, in case the model ignores that guidance.
 
+### Figure gate: no unverified numbers are shown or spoken
+
+Amounts, percentages, dates and limits do the most damage when they're wrong. In a streaming UI or a voice call, a check after the fact is too late, because the customer has already read or heard the number. So all agent text, from Claude or the fallback engine, passes through `NumberGate` (`lib/server/agent/numberGate.ts`):
+
+- **Text without figures streams word by word as before.** The word currently being written is always held, so neither `$` nor `1,7…` can leak out early.
+- **A sentence that contains a figure is held until it ends.** Every figure in it must then appear in the **evidence the agent had at that moment**: tool outputs, retrieved policy text, verified account facts, or the caller's own words. Rounding within 0.5% is allowed.
+- **Held text is checked *before* tools run.** That way, a number written before the lookup that would justify it can't be validated by evidence fetched afterwards.
+- **If any figure isn't found, the unsent part of that sentence is replaced and never shown or spoken.** The turn is marked `partial`, a specialist ticket is opened, and the UI shows "⚠ N unverified figures withheld". Voice speaks from the same gated stream, so TTS is covered too.
+- **What the gate leaves alone:** citation tags, ticket IDs, list numbering and bare counts of 3 or less.
+
+The gate checks that each number is *present* in the evidence, not that it's used correctly. "Refund $38.14", taking the days-used amount as the refund, would pass. The judge below and the server-side policy engine, which executes only previewed amounts, cover that case. Figures written as words ("fourteen days") aren't checked.
+
+Tested on 19 fallback-engine turns covering all demo flows and 10 policy questions: **0 legitimate figures withheld**. Unit tests cover invented amounts, percentages and dates, figures split across tokens, rounding, and evidence that arrives late. I haven't measured the false-withhold rate with Claude live yet.
+
 ### Second check after the answer
 
 When a turn finishes, the turn's **evidence** is the retrieved chunks, the tool outputs and the verified account facts. A Haiku 5.5 judge with structured output checks the answer against that evidence and returns `supported | partial | unsupported`. In fallback mode, a lexical/numeric check takes its place: every number in a claim must appear in the evidence, and claim sentences must overlap the evidence by at least 45%. If the verdict is **unsupported**, the agent opens a ticket automatically and tells the caller. The UI shows the verdict and the confidence meter, with tick marks at both thresholds.
@@ -222,7 +236,7 @@ npm run dev                   # http://localhost:3000
 - Adding **`DATABASE_URL`** (Postgres with pgvector, e.g. Neon) creates the schema and builds the index automatically on the first request. `npm run ingest` does it ahead of time.
 - Adding **`ANTHROPIC_API_KEY`** turns on the Claude agent, router and judge.
 - `npm run eval` runs the retrieval and escalation eval (development set). `npm run eval:holdout` runs the held-out set.
-- `npm test` runs the safety regression tests (confirmation, idempotency, lockout, redaction). They need no network or database.
+- `npm test` runs the regression tests (figure gate, confirmation, idempotency, lockout, redaction). They need no network or database.
 
 ### Deploying (Vercel)
 
@@ -242,5 +256,5 @@ components/                   Console, Ledger, VoiceDeck, Instruments, Rail
 knowledge/                    12 policy docs (Markdown + front-matter tier tags)
 lib/server/security/          PIN/card redaction, per-account lockout
 scripts/                      ingest, eval, held-out eval
-tests/                        safety regression tests
+tests/                        safety + figure-gate regression tests
 ```

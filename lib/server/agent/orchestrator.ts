@@ -11,6 +11,7 @@ import { runFallbackPlanner, type CallTool } from "./fallbackPlanner";
 import { AGENT_SYSTEM, chatNote, voiceNote } from "./prompts";
 import { SIM_TODAY } from "../tools/mockData";
 import { isAffirmative, redactSecrets } from "../security/redact";
+import { NumberGate } from "./numberGate";
 import { DEFAULT_CHAOS, type AgentEvent, type ChatRequest, type Engine, type StepId, type StepStatus, type TurnTrace } from "@/lib/shared/types";
 
 type BetaParam = Anthropic.Beta.Messages.BetaMessageParam;
@@ -63,13 +64,29 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
 
   const ctx: ToolContext = { session, chaos, channel: req.channel, citations: [], retrievals: [], escalations: [], turnId, userMessage: message, secrets: { pin } };
 
-  const say = (t: string) => {
+  const rawSay = (t: string) => {
     if (!t) return;
     if (!out.text) setStep("compose", "active");
     tracer.markFirstToken();
     out.text += t;
     emit({ type: "token", text: t });
   };
+  // Every figure the customer sees or hears must be in the evidence the agent had
+  // when it wrote it: tool outputs, retrieved policy text, verified account facts,
+  // and the caller's own words. Sentences with figures are held until checked.
+  const evidenceText = () =>
+    [
+      contextNote(session, voice, !!pin),
+      message,
+      ...ctx.retrievals.flatMap((r) => r.results.map((x) => x.chunk.body)),
+      ...toolOutputs,
+    ].join("\n");
+  const gate = new NumberGate(evidenceText, rawSay, (figures) => {
+    const span = tracer.start("numeric.gate", "guard", { withheld: figures.join(", ") });
+    tracer.end(span, "error", { action: "sentence withheld" });
+    emit({ type: "withheld", figures });
+  });
+  const say = (t: string) => gate.push(t);
   // fallback text is "typed" so chat and TTS behave the same as with a live model
   const sayTyped = async (t: string) => {
     const parts = t.match(/\S+\s*/g) ?? [t];
@@ -193,6 +210,7 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
         const c = classifyUpstreamError(e);
         emit({ type: "degraded", cause: c.cause, message: `${c.message} — the deterministic engine finished this turn.` });
         engine = "fallback";
+        gate.flush(); // check what the model wrote before it failed, against what it had seen
         if (out.text) say("\n\n");
         await runFallbackPlanner({ session, ctx, route, message: message, callTool, say: sayTyped, voice });
       }
@@ -200,6 +218,7 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
       await runFallbackPlanner({ session, ctx, route, message: message, callTool, say: sayTyped, voice });
     }
     if (signal.aborted) throw new DOMException("caller interrupted", "AbortError");
+    gate.flush();
     setStep("compose", "done");
 
     // ── VERIFY ──
@@ -212,7 +231,10 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
       emit({ type: "error", message: "Something went wrong on our side. Your conversation is saved — please try again." });
     }
   } finally {
-    if (signal.aborted) out.interrupted = true;
+    if (signal.aborted) {
+      out.interrupted = true;
+      gate.discard(); // never release held text from an interrupted turn
+    } else gate.flush();
     for (const s of ["route", "retrieve", "tools", "compose", "verify"] as StepId[]) if (!steps.has(s)) setStep(s, "skipped");
     for (const [s, st] of steps) if (st === "active") setStep(s, out.interrupted ? "error" : "done");
     for (const e of ctx.escalations) emit({ type: "escalation", ...e });
@@ -321,6 +343,9 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
       if (message.stop_reason === "max_tokens") throw new Error("tool input truncated (max_tokens)");
 
       messages.push({ role: "assistant", content: message.content as Anthropic.Beta.Messages.BetaContentBlockParam[] });
+      // Release held text BEFORE the tools run: a figure written before the lookup
+      // that would justify it must not be "validated" by evidence fetched afterwards.
+      gate.flush();
       if (out.text && !/\s$/.test(out.text)) say(" ");
       const results = await Promise.all(
         toolUses.map(async (tu) => {
@@ -343,14 +368,24 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
   // Grounding verification
   // ───────────────────────────────────────────────────────────────────────────
   async function verifyStep(route: Route) {
+    if (gate.withheld.length && !ctx.escalations.length) {
+      const r = await execTool("escalate_to_human", {
+        queue: "general",
+        reason: "Unverified figure withheld from the answer",
+        summary: `Q: ${message.slice(0, 160)} | figures not found in evidence: ${gate.withheld.join(", ").slice(0, 120)}`,
+      });
+      if (r.ok) say(`\n\n${voice ? "" : "_"}I've asked a specialist to confirm the exact figure (ticket ${r.value.ticketId}).${voice ? "" : "_"}`);
+    }
+    const gated = gate.withheld.length > 0;
     const conf = ctx.retrievals.length ? Math.max(...ctx.retrievals.map((r) => r.confidence)) : null;
     const band = conf === null ? "n/a" : conf >= config.confidenceAnswer ? "high" : conf >= config.confidenceEscalate ? "medium" : "low";
     const escalated = ctx.escalations.length > 0;
     const checkable = out.text.length > 40 && !escalated && route.intent !== "smalltalk" && route.intent !== "out_of_scope" && route.intent !== "human_handoff" && (ctx.citations.length > 0 || toolOutputs.length > 0);
     if (!checkable) {
       setStep("verify", "skipped", escalated ? "escalated" : undefined);
-      lastGrounding = { confidence: conf ?? 0, band, verdict: "skipped" };
-      emit({ type: "grounding", confidence: conf ?? 0, band: band as "high", verdict: "skipped", reason: escalated ? "handed to a human" : "nothing to verify" });
+      const v = gated ? "partial" : "skipped";
+      lastGrounding = { confidence: conf ?? 0, band, verdict: v };
+      emit({ type: "grounding", confidence: conf ?? 0, band: band as "high", verdict: v, reason: gated ? `figure withheld: ${gate.withheld.join(", ")}` : escalated ? "handed to a human" : "nothing to verify" });
       return;
     }
     setStep("verify", "active");
@@ -388,6 +423,7 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
       });
       if (r.ok) say(`\n\n${voice ? "" : "_"}I've also flagged this answer for a specialist to double-check (ticket ${r.value.ticketId}).${voice ? "" : "_"}`);
     }
+    if (gated && verdict.verdict === "supported") verdict = { verdict: "partial", unsupported_claims: gate.withheld.map((f) => `withheld figure ${f}`) };
     lastGrounding = { confidence: conf ?? 0, band, verdict: verdict.verdict };
     emit({
       type: "grounding",

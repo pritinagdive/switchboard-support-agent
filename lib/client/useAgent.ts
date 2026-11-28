@@ -39,6 +39,8 @@ export interface Turn {
   citations: Citation[];
   grounding?: { confidence: number; band: string; verdict: string; reason?: string };
   escalations: { ticketId: string; queue: string; reason: string }[];
+  /** figures that failed the numeric grounding gate and were never shown/spoken */
+  withheld: string[];
   degraded: { cause: string; message: string }[];
   error?: string;
   metrics?: TurnMetrics;
@@ -120,6 +122,8 @@ function reducer(s: State, a: Action): State {
             return t.degraded.some((d) => d.cause === e.cause) ? t : { ...t, degraded: [...t.degraded, { cause: e.cause, message: e.message }], engine: e.cause === "tool_outage" ? t.engine : "fallback" };
           case "error":
             return { ...t, error: e.message };
+          case "withheld":
+            return { ...t, withheld: [...t.withheld, ...e.figures] };
           case "trace":
             return { ...t, trace: e.trace, engine: e.trace.engine };
           case "done":
@@ -249,6 +253,7 @@ function blankTurn(userText: string, channel: Channel, ts: number, id?: string, 
     tools: [],
     citations: [],
     escalations: [],
+    withheld: [],
     degraded: [],
     live: !restored,
     restored,

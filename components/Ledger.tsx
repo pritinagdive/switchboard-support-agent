@@ -84,7 +84,7 @@ function AgentEntry({ turn: t, thresholds }: { turn: Turn; thresholds: { answer:
             <small>{e.reason}</small>
           </div>
         ))}
-        {(t.grounding || t.citations.length > 0) && !t.live && <Verdict turn={t} thresholds={thresholds} />}
+        {(t.grounding || t.citations.length > 0 || t.withheld.length > 0) && !t.live && <Verdict turn={t} thresholds={thresholds} />}
       </div>
     </article>
   );
@@ -172,6 +172,11 @@ function Verdict({ turn: t, thresholds }: { turn: Turn; thresholds: { answer: nu
         </div>
       )}
       {verdictBadge}
+      {t.withheld.length > 0 && (
+        <span className="badge warn" title="These figures were not found in the tool results or policy text, so they were never shown or spoken.">
+          ⚠ {t.withheld.length} unverified figure{t.withheld.length > 1 ? "s" : ""} withheld
+        </span>
+      )}
       {t.citations.length > 0 && (
         <div className="sources">
           {t.citations.map((c) => (

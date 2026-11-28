@@ -100,6 +100,8 @@ export type AgentEvent =
       reason?: string;
     }
   | { type: "escalation"; ticketId: string; queue: string; reason: string }
+  /** a sentence containing figures not found in the evidence was held back */
+  | { type: "withheld"; figures: string[] }
   | { type: "customer"; customer: CustomerCard }
   | {
       type: "degraded";
