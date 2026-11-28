@@ -2,6 +2,8 @@
 
 Switchboard is the support desk for **Kiln Workspace**, a fictional SaaS product. Callers can type or talk. Either way they reach the same agent, and it keeps the same memory. The agent answers from policy documents and cites its sources. It checks who the caller is, their plan and their contract before it touches an account. When it isn't sure, it hands off to a human. Every step can be inspected: prompts, tool calls, tokens, latency and cost.
 
+**Live:** https://switchboard-support-agent.vercel.app
+
 ```
 Next.js 16 (App Router) · TypeScript · Claude (Opus 5.5 agent, Haiku 5.5 router/judge)
 Postgres + pgvector (Neon) · SSE streaming · Web Speech API voice · zero-key fallback engine
