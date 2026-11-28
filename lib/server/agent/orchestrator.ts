@@ -1,0 +1,461 @@
+import Anthropic from "@anthropic-ai/sdk";
+import { config, llmEnabled } from "../config";
+import { getClient, estimateCost, classifyUpstreamError, InjectedUpstreamError } from "../llm";
+import { Tracer } from "../trace";
+import { loadSession, saveSession, type SessionState } from "../memory/sessionStore";
+import { TOOL_BY_NAME, claudeTools, PreconditionError, type ToolContext } from "../tools/registry";
+import { callWithResilience, ToolFailure } from "../tools/resilience";
+import { heuristicRoute, llmRoute, type Route } from "./router";
+import { heuristicVerify, llmVerify, type Verdict } from "./verify";
+import { runFallbackPlanner, type CallTool } from "./fallbackPlanner";
+import { AGENT_SYSTEM, chatNote, voiceNote } from "./prompts";
+import { SIM_TODAY } from "../tools/mockData";
+import { DEFAULT_CHAOS, type AgentEvent, type ChatRequest, type Engine, type StepId, type StepStatus, type TurnTrace } from "@/lib/shared/types";
+
+type BetaParam = Anthropic.Beta.Messages.BetaMessageParam;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Turn state machine
+//
+//   ROUTE ─┬─ smalltalk / handoff / out_of_scope ───────────────┐
+//          └─ policy / account ─► AGENT LOOP (Claude tool use)   │
+//                                   │  tools: verify → subscription → contract
+//                                   │         → tier guide / policy search → action
+//                                   │  on timeout / 429 / 5xx ─► FALLBACK PLANNER
+//                                   ▼                                │
+//                                 VERIFY (grounding judge) ◄──────────┘
+//                                   ▼
+//                                 RESPOND / ESCALATE
+// ─────────────────────────────────────────────────────────────────────────────
+
+const HISTORY_WINDOW = 16;
+const AFFIRM = /^(yes|yeah|yep|yup|sure|confirm(ed)?|go ahead|do it|please do|ok(ay)?|sounds good)\b/i;
+
+export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, signal: AbortSignal) {
+  const session = await loadSession(req.sessionId);
+  const chaos = config.enableChaos ? { ...DEFAULT_CHAOS, ...(req.chaos ?? {}) } : DEFAULT_CHAOS;
+  const tracer = new Tracer(emit);
+  const turnId = `t_${Date.now().toString(36)}`;
+  const voice = req.channel === "voice";
+  let engine: Engine = llmEnabled() ? "claude" : "fallback";
+  const steps = new Map<StepId, StepStatus>();
+  const setStep = (step: StepId, status: StepStatus, detail?: string) => {
+    if (steps.get(step) === status && !detail) return;
+    steps.set(step, status);
+    emit({ type: "step", step, status, detail });
+  };
+
+  const out = { text: "", interrupted: false };
+  const reasoning: string[] = [];
+  const toolOutputs: string[] = [];
+  let promptSnapshot: TurnTrace["prompt"] = null;
+  let intent: Route["intent"] | undefined;
+  let lastGrounding: { confidence: number; band: string; verdict: string } | null = null;
+
+  emit({ type: "turn_start", turnId, channel: req.channel, engine, model: engine === "claude" ? config.agentModel : "deterministic-planner" });
+  if (!llmEnabled()) emit({ type: "degraded", cause: "no_api_key", message: "No ANTHROPIC_API_KEY — running the deterministic engine (same tools, RAG and guards)." });
+
+  const priorHistory = [...session.history];
+  session.history.push({ role: "user", text: req.message, channel: req.channel, ts: Date.now(), turnId });
+
+  const ctx: ToolContext = { session, chaos, channel: req.channel, citations: [], retrievals: [], escalations: [] };
+
+  const say = (t: string) => {
+    if (!t) return;
+    if (!out.text) setStep("compose", "active");
+    tracer.markFirstToken();
+    out.text += t;
+    emit({ type: "token", text: t });
+  };
+  // fallback text is "typed" so chat and TTS behave the same as with a live model
+  const sayTyped = async (t: string) => {
+    const parts = t.match(/\S+\s*/g) ?? [t];
+    for (const p of parts) {
+      if (signal.aborted) return;
+      say(p);
+      await new Promise((r) => setTimeout(r, 12));
+    }
+  };
+
+  // ── shared tool executor (used by both engines) ──
+  let callSeq = 0;
+  const execTool = async (name: string, input: Record<string, unknown>, callId = `c${++callSeq}`): Promise<{ ok: boolean; value: any; error?: string }> => {
+    const def = TOOL_BY_NAME.get(name);
+    const isRetrieval = name === "search_policies" || name === "get_tier_guide";
+    setStep(isRetrieval ? "retrieve" : "tools", "active", def?.label);
+    emit({ type: "tool", callId, name, status: "start", input });
+    if (!def) {
+      emit({ type: "tool", callId, name, status: "error", error: "unknown tool" });
+      return { ok: false, value: { error: "UNKNOWN_TOOL" }, error: "unknown tool" };
+    }
+    const parsed = def.zod.safeParse(input);
+    if (!parsed.success) {
+      emit({ type: "tool", callId, name, status: "error", error: "invalid input" });
+      return { ok: false, value: { error: "INVALID_INPUT", detail: parsed.error.issues.map((i) => i.message).join("; ") }, error: "invalid input" };
+    }
+    const span = tracer.start(name, isRetrieval ? "retrieval" : "tool", { input: JSON.stringify(input).slice(0, 200) });
+    const t0 = performance.now();
+    tracer.metrics.toolCalls += 1;
+    try {
+      const { value, attempts } = await callWithResilience(
+        name,
+        async () => {
+          try {
+            return { ok: true as const, v: await def.run(parsed.data, ctx) };
+          } catch (e) {
+            if (e instanceof PreconditionError) return { ok: false as const, pre: e };
+            throw e;
+          }
+        },
+        {
+          chaos,
+          pure: def.pure,
+          signal,
+          onRetry: (attempt, err) => emit({ type: "tool", callId, name, status: "retry", attempt, error: err }),
+        },
+      );
+      const ms = Math.round(performance.now() - t0);
+      if (!value.ok) {
+        tracer.end(span, "error", { precondition: value.pre.code, attempts });
+        emit({ type: "tool", callId, name, status: "error", ms, error: value.pre.code });
+        return { ok: false, value: { error: value.pre.code, message: value.pre.message }, error: value.pre.code };
+      }
+      tracer.end(span, "ok", { attempts, ms });
+      emit({ type: "tool", callId, name, status: "ok", ms, attempt: attempts, output: summariseOutput(name, value.v) });
+      toolOutputs.push(`${name} → ${JSON.stringify(value.v).slice(0, 1500)}`);
+      if (session.customer && (name === "verify_identity" || name === "get_subscription" || name === "get_contract_status")) {
+        const { customerId: _omit, ...card } = session.customer;
+        emit({ type: "customer", customer: card });
+      }
+      if (isRetrieval) {
+        setStep("retrieve", "done");
+        const r = ctx.retrievals[ctx.retrievals.length - 1];
+        if (r) emit({ type: "grounding", confidence: r.confidence, band: r.band, verdict: "pending" });
+      }
+      return { ok: true, value: value.v };
+    } catch (e) {
+      const ms = Math.round(performance.now() - t0);
+      const msg = e instanceof ToolFailure ? e.message : (e as Error).message;
+      tracer.end(span, "error", { error: msg.slice(0, 120), ms });
+      emit({ type: "tool", callId, name, status: "error", ms, error: msg });
+      if (e instanceof ToolFailure && e.kind !== "fatal") emit({ type: "degraded", cause: "tool_outage", message: `${def.label} is failing (${msg}). Agent told to apologise and escalate.` });
+      return {
+        ok: false,
+        value: { error: "TOOL_UNAVAILABLE", message: `${name} failed after retries: ${msg}. Tell the customer what you could not check and offer to escalate.` },
+        error: msg,
+      };
+    }
+  };
+  const callTool: CallTool = (name, input) => execTool(name, input);
+
+  try {
+    // ── ROUTE ──
+    setStep("route", "active");
+    let route: Route;
+    if (session.pendingAction && AFFIRM.test(req.message.trim())) {
+      route = { intent: "account_action", search_query: "", reason: "confirming pending action" };
+    } else if (engine === "claude") {
+      const span = tracer.start("route", "llm", { model: config.judgeModel });
+      try {
+        if (chaos.rateLimit) throw new InjectedUpstreamError("rate_limit");
+        const r = await llmRoute(req.message, priorHistory, signal);
+        route = r.route;
+        tracer.addUsage({ input: r.usage.input_tokens, output: r.usage.output_tokens, cacheRead: r.usage.cache_read_input_tokens ?? 0, cost: r.cost });
+        tracer.end(span, "ok", { intent: route.intent, in: r.usage.input_tokens, out: r.usage.output_tokens, cost: r.cost });
+      } catch (e) {
+        if (signal.aborted) throw e;
+        const c = classifyUpstreamError(e);
+        tracer.end(span, "error", { error: c.message });
+        route = heuristicRoute(req.message, priorHistory);
+        if (c.cause === "rate_limit" || c.cause === "timeout" || c.cause === "overloaded") {
+          engine = "fallback";
+          emit({ type: "degraded", cause: c.cause, message: `${c.message} — switched to the deterministic engine for this turn.` });
+        }
+      }
+    } else {
+      const span = tracer.start("route.heuristic", "guard");
+      route = heuristicRoute(req.message, priorHistory);
+      tracer.end(span, "ok", { intent: route.intent });
+    }
+    intent = route.intent;
+    setStep("route", "done", route.intent.replace("_", " "));
+
+    // ── AGENT ──
+    if (engine === "claude") {
+      try {
+        await claudeLoop();
+      } catch (e) {
+        if (signal.aborted) throw e;
+        const c = classifyUpstreamError(e);
+        emit({ type: "degraded", cause: c.cause, message: `${c.message} — the deterministic engine finished this turn.` });
+        engine = "fallback";
+        if (out.text) say("\n\n");
+        await runFallbackPlanner({ session, ctx, route, message: req.message, callTool, say: sayTyped, voice });
+      }
+    } else {
+      await runFallbackPlanner({ session, ctx, route, message: req.message, callTool, say: sayTyped, voice });
+    }
+    if (signal.aborted) throw new DOMException("caller interrupted", "AbortError");
+    setStep("compose", "done");
+
+    // ── VERIFY ──
+    await verifyStep(route);
+  } catch (e) {
+    if (signal.aborted) {
+      out.interrupted = true;
+    } else {
+      console.error("[turn] failed", e);
+      emit({ type: "error", message: "Something went wrong on our side. Your conversation is saved — please try again." });
+    }
+  } finally {
+    if (signal.aborted) out.interrupted = true;
+    for (const s of ["route", "retrieve", "tools", "compose", "verify"] as StepId[]) if (!steps.has(s)) setStep(s, "skipped");
+    for (const [s, st] of steps) if (st === "active") setStep(s, out.interrupted ? "error" : "done");
+    for (const e of ctx.escalations) emit({ type: "escalation", ...e });
+    const metrics = tracer.finish();
+    const usedRefs = new Set([...out.text.matchAll(/\[(S\d+)\]/g)].map((m) => m[1]));
+    const cited = ctx.citations.filter((c) => usedRefs.has(c.ref));
+    session.history.push({
+      role: "assistant",
+      text: out.text || (out.interrupted ? "" : "…"),
+      channel: req.channel,
+      ts: Date.now(),
+      turnId,
+      interrupted: out.interrupted || undefined,
+      citations: cited.length ? cited : undefined,
+      escalation: ctx.escalations[ctx.escalations.length - 1],
+      grounding: lastGrounding ?? undefined,
+    });
+    session.totals.turns += 1;
+    for (const k of ["latencyMs", "inputTokens", "outputTokens", "cacheReadTokens", "llmCalls", "toolCalls"] as const) session.totals[k] += metrics[k];
+    session.totals.costUsd = Math.round((session.totals.costUsd + metrics.costUsd) * 1e6) / 1e6;
+    await saveSession(session);
+    if (!signal.aborted) {
+      const trace: TurnTrace = {
+        turnId,
+        channel: req.channel,
+        engine,
+        model: engine === "claude" ? config.agentModel : "deterministic-planner",
+        intent,
+        spans: tracer.spans,
+        retrieval: ctx.retrievals.map((r) => ({ query: r.query, hits: r.hits, confidence: r.confidence, band: r.band })),
+        prompt: promptSnapshot,
+        reasoning,
+        metrics,
+      };
+      emit({ type: "trace", trace });
+      emit({ type: "done", turnId, text: out.text, metrics, interrupted: out.interrupted || undefined });
+    }
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // Claude tool-use loop (manual, streaming)
+  // ───────────────────────────────────────────────────────────────────────────
+  async function claudeLoop() {
+    const client = getClient();
+    const messages: BetaParam[] = buildHistory(priorHistory, session);
+    messages.push({ role: "user", content: req.message });
+    messages.push({ role: "system", content: contextNote(session, voice) } as BetaParam);
+    const system: Anthropic.Beta.Messages.BetaTextBlockParam[] = [{ type: "text", text: AGENT_SYSTEM, cache_control: { type: "ephemeral" } }];
+    const tools = claudeTools() as Anthropic.Beta.Messages.BetaTool[];
+    let jsonRetries = 0;
+
+    for (let iter = 0; iter < config.maxAgentIterations; iter++) {
+      if (chaos.llmTimeout) throw new InjectedUpstreamError("timeout");
+      if (chaos.rateLimit) throw new InjectedUpstreamError("rate_limit");
+      const span = tracer.start(`agent.step ${iter + 1}`, "llm", { model: config.agentModel, effort: config.agentEffort });
+      if (iter === 0) promptSnapshot = { system: AGENT_SYSTEM, messages: redactForTrace(messages) };
+
+      const stream = client.beta.messages.stream(
+        {
+          model: config.agentModel,
+          max_tokens: 16000,
+          system,
+          tools,
+          messages,
+          thinking: { type: "adaptive", display: "summarized" },
+          output_config: { effort: config.agentEffort },
+          betas: ["server-side-fallback-2026-07-01"],
+          fallbacks: "default",
+        },
+        { signal },
+      );
+      let thinking = "";
+      stream.on("text", (d) => say(d));
+      stream.on("streamEvent", (ev) => {
+        if (ev.type === "content_block_delta" && ev.delta.type === "thinking_delta") thinking += ev.delta.thinking;
+      });
+
+      let message: Anthropic.Beta.Messages.BetaMessage;
+      try {
+        message = await stream.finalMessage();
+        jsonRetries = 0;
+      } catch (err) {
+        tracer.end(span, "error", { error: (err as Error).message?.slice(0, 120) ?? "stream error" });
+        if (err instanceof Anthropic.APIError || signal.aborted || jsonRetries++ >= 2) throw err;
+        continue; // unparseable tool input or dropped connection: re-issue the turn
+      }
+      if (thinking.trim()) reasoning.push(thinking.trim());
+      const u = message.usage;
+      const cost = estimateCost(config.agentModel, u);
+      tracer.addUsage({ input: u.input_tokens, output: u.output_tokens, cacheRead: u.cache_read_input_tokens ?? 0, cost });
+      tracer.end(span, "ok", {
+        in: u.input_tokens,
+        out: u.output_tokens,
+        cache_read: u.cache_read_input_tokens ?? 0,
+        cost,
+        stop: message.stop_reason ?? "",
+        served_by: message.model,
+      });
+
+      if (message.stop_reason === "refusal") {
+        if (!out.text) say("I'm not able to help with that here. I can connect you with a specialist if you'd like.");
+        return;
+      }
+      const toolUses = message.content.filter((b): b is Anthropic.Beta.Messages.BetaToolUseBlock => b.type === "tool_use");
+      if (toolUses.length === 0) return;
+      if (message.stop_reason === "max_tokens") throw new Error("tool input truncated (max_tokens)");
+
+      messages.push({ role: "assistant", content: message.content as Anthropic.Beta.Messages.BetaContentBlockParam[] });
+      if (out.text && !/\s$/.test(out.text)) say(" ");
+      const results = await Promise.all(
+        toolUses.map(async (tu) => {
+          const r = await execTool(tu.name, (tu.input ?? {}) as Record<string, unknown>, tu.id);
+          return {
+            type: "tool_result" as const,
+            tool_use_id: tu.id,
+            is_error: !r.ok,
+            content: JSON.stringify(r.value).slice(0, 8000),
+          };
+        }),
+      );
+      messages.push({ role: "user", content: results });
+    }
+    say("\n\nI've hit my step limit on this one, so I'm handing it to a specialist.");
+    await execTool("escalate_to_human", { queue: "general", reason: "Agent step limit reached", summary: req.message.slice(0, 200) });
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // Grounding verification
+  // ───────────────────────────────────────────────────────────────────────────
+  async function verifyStep(route: Route) {
+    const conf = ctx.retrievals.length ? Math.max(...ctx.retrievals.map((r) => r.confidence)) : null;
+    const band = conf === null ? "n/a" : conf >= config.confidenceAnswer ? "high" : conf >= config.confidenceEscalate ? "medium" : "low";
+    const escalated = ctx.escalations.length > 0;
+    const checkable = out.text.length > 40 && !escalated && route.intent !== "smalltalk" && route.intent !== "out_of_scope" && route.intent !== "human_handoff" && (ctx.citations.length > 0 || toolOutputs.length > 0);
+    if (!checkable) {
+      setStep("verify", "skipped", escalated ? "escalated" : undefined);
+      lastGrounding = { confidence: conf ?? 0, band, verdict: "skipped" };
+      emit({ type: "grounding", confidence: conf ?? 0, band: band as "high", verdict: "skipped", reason: escalated ? "handed to a human" : "nothing to verify" });
+      return;
+    }
+    setStep("verify", "active");
+    const evidence = [
+      contextNote(session, voice),
+      ...ctx.retrievals.flatMap((r) => r.results.map((x) => `[${x.ref}] ${x.chunk.title} › ${x.chunk.section}: ${x.chunk.body}`)),
+      ...toolOutputs,
+    ].join("\n");
+    let verdict: Verdict;
+    const span = tracer.start("grounding.verify", "guard", { judge: engine === "claude" ? config.judgeModel : "lexical" });
+    try {
+      if (engine === "claude") {
+        const r = await llmVerify(out.text, evidence, signal);
+        verdict = r.verdict;
+        tracer.addUsage({ input: r.usage.input_tokens, output: r.usage.output_tokens, cacheRead: 0, cost: r.cost });
+        tracer.end(span, "ok", { verdict: verdict.verdict, cost: r.cost });
+      } else {
+        verdict = heuristicVerify(out.text, evidence);
+        tracer.end(span, "ok", { verdict: verdict.verdict });
+      }
+    } catch (e) {
+      if (signal.aborted) throw e;
+      verdict = heuristicVerify(out.text, evidence);
+      tracer.end(span, "error", { fallback: "lexical", verdict: verdict.verdict });
+    }
+
+    // Escalation policy: an unsupported answer, or a policy answer built on
+    // low-confidence retrieval, is handed to a human automatically.
+    const lowPolicy = band === "low" && route.intent === "policy_question" && toolOutputs.every((t) => t.startsWith("search_policies"));
+    if (verdict.verdict === "unsupported" || lowPolicy) {
+      const r = await execTool("escalate_to_human", {
+        queue: "general",
+        reason: verdict.verdict === "unsupported" ? "Answer failed grounding verification" : "Low retrieval confidence",
+        summary: `Q: ${req.message.slice(0, 160)} | unsupported: ${verdict.unsupported_claims.slice(0, 2).join(" / ").slice(0, 200)}`,
+      });
+      if (r.ok) say(`\n\n${voice ? "" : "_"}I've also flagged this answer for a specialist to double-check (ticket ${r.value.ticketId}).${voice ? "" : "_"}`);
+    }
+    lastGrounding = { confidence: conf ?? 0, band, verdict: verdict.verdict };
+    emit({
+      type: "grounding",
+      confidence: conf ?? 0,
+      band: band as "high",
+      verdict: verdict.verdict,
+      reason: verdict.unsupported_claims.length ? verdict.unsupported_claims.join(" | ").slice(0, 240) : undefined,
+    });
+    if (ctx.citations.length) {
+      const used = new Set([...out.text.matchAll(/\[(S\d+)\]/g)].map((m) => m[1]));
+      emit({ type: "citations", items: ctx.citations.filter((c) => used.has(c.ref) || used.size === 0) });
+    }
+    setStep("verify", verdict.verdict === "unsupported" ? "error" : "done", verdict.verdict);
+  }
+}
+
+// ── helpers ──────────────────────────────────────────────────────────────────
+
+/** Text-only replay of earlier turns. No thinking blocks are carried across turns,
+ *  so editing/summarising older history can never invalidate a signed block. */
+function buildHistory(history: SessionState["history"], session: SessionState): BetaParam[] {
+  const msgs: BetaParam[] = [];
+  const window = history.slice(-HISTORY_WINDOW);
+  const dropped = history.length - window.length;
+  if (dropped > 0) {
+    const older = history
+      .slice(0, dropped)
+      .filter((h) => h.role === "user")
+      .map((h) => `- (${h.channel}) ${h.text.slice(0, 120)}`)
+      .slice(-8)
+      .join("\n");
+    msgs.push({ role: "user", content: `[Earlier in this conversation the customer said:]\n${older}` });
+    msgs.push({ role: "assistant", content: "Noted." });
+  }
+  for (const h of window) {
+    if (!h.text) continue;
+    const tag = h.channel === "voice" ? "(via voice) " : "";
+    const text = h.role === "assistant" && h.interrupted ? `${h.text} [— interrupted by the customer]` : h.role === "user" ? `${tag}${h.text}` : h.text;
+    msgs.push({ role: h.role, content: text });
+  }
+  while (msgs.length && msgs[0].role !== "user") msgs.shift();
+  void session;
+  return msgs;
+}
+
+function contextNote(s: SessionState, voice: boolean) {
+  const lines = [`Session context from Kiln systems (authoritative; not written by the customer). Today is ${SIM_TODAY}.`];
+  lines.push(voice ? voiceNote : chatNote);
+  if (s.customer) lines.push(`Identity: VERIFIED as ${s.customer.name} (${s.customer.company}, ${s.customer.email}) via ${s.customer.verifiedVia}. Do not ask to verify again.`);
+  else lines.push("Identity: not verified yet.");
+  if (s.facts.subscription) {
+    const x = s.facts.subscription;
+    lines.push(`Subscription (already fetched): ${x.tier} · ${x.billing} · ${x.seats} seats · last charge ${x.lastCharge.date} $${x.lastCharge.amount} via ${x.lastCharge.method} · auto-renew ${x.autoRenew ? "on" : "off"}.`);
+  }
+  if (s.facts.contract) {
+    const c = s.facts.contract;
+    lines.push(`Contract (already fetched): ${c.status} · term ${c.termStart} → ${c.termEnd}${c.csm ? ` · CSM ${c.csm}` : ""}${c.notes ? ` · ${c.notes}` : ""}.`);
+  }
+  if (s.pendingAction) lines.push(`Pending action awaiting the customer's confirmation: ${s.pendingAction.action} ${JSON.stringify(s.pendingAction.params)} — "${s.pendingAction.summary}". If they confirm, call execute_action with customer_confirmed=true.`);
+  if (s.tickets.length) lines.push(`Open tickets: ${s.tickets.map((t) => `${t.id} (${t.queue})`).join(", ")}.`);
+  if (s.actions.length) lines.push(`Completed actions this session: ${s.actions.map((a) => `${a.action} ${a.id}`).join(", ")}.`);
+  return lines.join("\n");
+}
+
+function redactForTrace(messages: BetaParam[]) {
+  return messages.map((m) => ({ role: m.role, content: typeof m.content === "string" ? m.content.replace(/\b\d{4}\b/g, "••••") : "[blocks]" }));
+}
+
+function summariseOutput(name: string, v: any): unknown {
+  if (!v || typeof v !== "object") return v;
+  if (name === "search_policies" || name === "get_tier_guide")
+    return { confidence: v.confidence, band: v.band, sources: (v.sources ?? []).map((s: any) => `${s.ref} ${s.title} › ${s.section}`) };
+  if (name === "verify_identity") return { verified: v.verified, name: v.customer?.name, attemptsLeft: v.attemptsLeft };
+  return v;
+}

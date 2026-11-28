@@ -1,0 +1,232 @@
+# Switchboard: a customer support agent for chat and live voice
+
+Switchboard is the support desk for **Kiln Workspace**, a fictional SaaS product. Callers can type or talk. Either way they reach the same agent, and it keeps the same memory. The agent answers from policy documents and cites its sources. It checks who the caller is, their plan and their contract before it touches an account. When it isn't sure, it hands off to a human. Every step can be inspected: prompts, tool calls, tokens, latency and cost.
+
+```
+Next.js 16 (App Router) · TypeScript · Claude (Opus 5.5 agent, Haiku 5.5 router/judge)
+Postgres + pgvector (Neon) · SSE streaming · Web Speech API voice · zero-key fallback engine
+```
+
+---
+
+## What it does
+
+| Requirement | How Switchboard does it |
+|---|---|
+| **Chat with live step status** | `POST /api/chat` streams typed `AgentEvent`s over SSE. The UI folds them into a *signal path* (Route → Retrieve → Tools → Compose → Verify), tool-call rows ("patch cords") with retries and timings, then tokens, citations and a grounding verdict. |
+| **Real-time voice** | A Chat/Voice toggle switches to an oscilloscope deck. It shows the real mic waveform (Web Audio `AnalyserNode`), a synthetic agent-voice envelope, and live interim transcripts (Web Speech). Replies are spoken **sentence by sentence while tokens are still streaming**. |
+| **Interruption handling** | Barge-in uses mic energy (an adaptive threshold that has to hold for about 260 ms). When it fires, the app cancels TTS and aborts the fetch. The server sees the abort, cancels the Claude stream, and saves the partial reply flagged `interrupted`, so the next turn knows it was cut off. Space bar or the Stop button do the same. |
+| **Observability drawer** | The "Instruments" drawer shows: a latency waterfall (LLM / retrieval / tool / guard spans, live while running), TTFT, tokens in/out/cached, estimated $ cost, the exact prompt sent (PINs masked), the adaptive-thinking summary, a retrieval table (dense/lexical/fused per chunk), and session p50/p95 latency. |
+| **RAG + grounding** | Hybrid retrieval over pgvector + Postgres full-text, with tier-aware filtering. A calibrated confidence score decides whether to answer, answer with a caveat, or escalate. After each answer, a **second check** (Haiku judge, or a lexical/numeric check offline) can flag the answer and open a ticket. |
+| **Multi-step tools** | 7 mock tools. The chain is `verify_identity → get_subscription → get_contract_status → get_tier_guide / search_policies → execute_action`, plus `escalate_to_human`. Preconditions and policy limits are enforced **in code**, not in the prompt. |
+| **Resilience** | Tools get a timeout, then 3 retries with jittered backoff, then a circuit breaker. An LLM timeout, 429 or 5xx hands the *same turn* to a deterministic planner that uses the same tools and RAG. A fault-injection panel lets you trigger each failure. |
+| **Shared memory** | One server-side session per caller, stored in Postgres JSONB. Chat and voice turns append to the same history and share verified identity. Verify by voice, then continue in chat without repeating yourself. The session survives reloads. |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Browser
+    UI[Console<br/>ledger · signal path · cords]
+    V[Voice deck<br/>Web Speech · AnalyserNode · speechSynthesis]
+    I[Instruments drawer]
+  end
+  UI -- POST /api/chat --> SSE
+  V -- utterance / abort on barge-in --> SSE
+  SSE[[SSE stream<br/>AgentEvent frames]] --> UI & I
+  subgraph Server["Next.js route handlers (Node runtime)"]
+    O[Turn state machine<br/>orchestrator.ts]
+    R[Router<br/>Haiku 5.5 · structured output]
+    A[Agent loop<br/>Opus 5.5 · streaming tool use]
+    F[Fallback planner<br/>deterministic]
+    J[Grounding judge<br/>Haiku 5.5 / lexical]
+    T[Tool registry<br/>zod-validated · resilient]
+    M[(Session memory<br/>Postgres JSONB)]
+  end
+  O --> R --> A
+  A -- timeout / 429 / 5xx --> F
+  A & F --> T
+  T --> RAG[Hybrid retriever]
+  RAG --> PG[(pgvector + tsvector<br/>Neon Postgres)]
+  T --> CRM[(Mock CRM / billing)]
+  A & F --> J
+  O <--> M
+```
+
+### One turn, as a state machine
+
+```
+ROUTE ──┬─ smalltalk / handoff / out_of_scope ───────────────────────────┐
+        └─ policy / account ─► AGENT LOOP (Claude, ≤ 8 tool rounds)       │
+                                 │  verify → subscription → contract       │
+                                 │  → tier guide / policy search → action  │
+                                 │  on timeout · 429 · 5xx ─► FALLBACK ────┤
+                                 ▼                                         │
+                               VERIFY (grounding judge) ◄──────────────────┘
+                                 ▼
+                         RESPOND  or  ESCALATE (ticket + summary)
+```
+
+I wrote a **custom state machine** instead of using LangGraph or Mastra. The graph is small and fixed. What I needed was fine control over streaming events, abort propagation and fallback in the middle of a turn, and a framework would mostly have been in the way. Each transition emits a `step` event, and each unit of work opens a trace span.
+
+---
+
+## Retrieval and grounding
+
+### Chunking choices
+
+Policies are written as *document → section → rules*, and a support question nearly always targets one rule in one section. So the chunker (`lib/server/rag/chunker.ts`) works like this:
+
+1. **It splits on H2/H3 headings.** A section is the natural unit to retrieve. Fixed-size windows would cut rules in half, for example "refunds within 14 days… *[chunk break]* …minus prorated days used".
+2. **It puts a breadcrumb at the top of each chunk** (`Refund Policy › Pro annual refunds`). The chunk carries its own context into both the embedding and the prompt. This is a cheap form of contextual retrieval.
+3. **It merges tiny sections** (under 40 tokens) into the next one, so that a one-line section doesn't win on a single keyword.
+4. **It splits oversized sections** (over 220 tokens) at paragraph boundaries, with a one-paragraph overlap.
+5. **It tags each chunk with its tier** (`all | starter | pro | enterprise`). Once the caller's tier is known, retrieval is filtered to `all + their tier`. A Starter customer never gets quoted the Enterprise SLA.
+
+The result is 12 documents → 44 chunks, averaging about 90 tokens. Small chunks keep citations precise, and the breadcrumb keeps the context.
+
+### Hybrid retrieval and fusion
+
+- **Dense:** pgvector cosine search (HNSW index) over 512-dimension embeddings.
+- **Lexical:** Postgres `tsvector` with section headings weighted `A`, body `B` and doc title `D`, ranked with `ts_rank_cd`. In memory mode, BM25 does this job.
+- **Fusion:** a weighted sum of min-max-normalised dense score, lexical score and *per-chunk query-term coverage*. I started with RRF but dropped it because it throws away score margins. On policy vocabulary, a decisive lexical margin ("past_due", "SCIM", "14 days") is the strongest signal available.
+
+### Confidence (what decides whether to escalate)
+
+The fusion score is relative to whatever candidates came back, so it can't be used as a threshold. Confidence blends three signals, and each one catches a different way retrieval fails:
+
+```
+confidence = 0.45 · denseNorm   – best cosine, calibrated per embedder (lo/hi)
+           + 0.40 · coverage    – share of the query's content terms present in the top chunks
+           + 0.15 · agreement   – do dense and lexical agree on the winner?
+```
+
+| band | rule | behaviour |
+|---|---|---|
+| high | ≥ 0.58 | answer and cite |
+| medium | 0.38 – 0.58 | answer only what the sources say explicitly, offer a human |
+| low | < 0.38 | don't answer; `escalate_to_human` with a summary |
+
+The thresholds can be set with `CONFIDENCE_ANSWER` and `CONFIDENCE_ESCALATE`. The `search_policies` tool returns the band *and* plain-language guidance to the model (for example "LOW CONFIDENCE: do not guess…"). The orchestrator also enforces escalation in code, in case the model ignores that guidance.
+
+### Second check after the answer
+
+When a turn finishes, the turn's **evidence** is the retrieved chunks, the tool outputs and the verified account facts. A Haiku 5.5 judge with structured output checks the answer against that evidence and returns `supported | partial | unsupported`. In fallback mode, a lexical/numeric check takes its place: every number in a claim must appear in the evidence, and claim sentences must overlap the evidence by at least 45%. If the verdict is **unsupported**, the agent opens a ticket automatically and tells the caller. The UI shows the verdict and the confidence meter, with tick marks at both thresholds.
+
+### Measured (`npm run eval`, local embedder, 24 in-scope and 10 out-of-scope questions)
+
+```
+in-scope  (24): hit@1 75% · hit@4 96% · answered (not escalated) 92% · mean conf 0.619
+out-scope (10): escalated 100%                                         · mean conf 0.102
+```
+
+The two in-scope questions that got escalated retrieved the right document but scored just under the threshold. That is the safe way to fail. *Caveat:* this is a small development set, and I tuned the synonym map while looking at it. Treat these numbers as a smoke test, not a benchmark.
+
+---
+
+## Tools and guardrails
+
+| Tool | Requires | Notes |
+|---|---|---|
+| `verify_identity(email, pin)` | – | 3 attempts, then locked. Never says which field was wrong. |
+| `get_subscription()` | verified | Tier, billing cycle, seats, last charge, auto-renew. |
+| `get_contract_status()` | verified | `active · past_due · in_notice · expired`, term, CSM, monthly uptime. |
+| `get_tier_guide(topic)` | subscription | Pulls only that tier's playbook chunks plus `all`. |
+| `search_policies(query)` | – | Hybrid RAG with tier filter. Returns `[S#]` sources, confidence and guidance. |
+| `execute_action(action, params, customer_confirmed)` | verified + subscription + contract | `customer_confirmed=false` returns a **dry-run preview** with exact amounts. The policy engine enforces windows, limits ($2,500 refund cap, 25% credit cap) and contract state. |
+| `escalate_to_human(queue, reason, summary)` | – | Creates a ticket with a summary. Never fault-injected. |
+
+The model proposes and the code disposes. Preconditions throw typed `PreconditionError`s, which go back to the model as `is_error` tool results so it can recover (for example, call `get_subscription` first). Every tool input is validated with zod **before** it runs. That matters because tools use `eager_input_streaming`, and with it the API no longer validates inputs.
+
+**Demo callers.** All of these are fictional and use `.example` domains:
+
+| Caller | Credentials | Scenario |
+|---|---|---|
+| Maya Chen | `maya@lumenlabs.example` / `4821` | Pro annual, charged 8 days ago → prorated refund $1,701.86 |
+| Raj Patel | `raj@northwind-freight.example` / `7390` | Enterprise in notice, October uptime 99.82% → 10% SLA credit |
+| Sam Okafor | `sam@tinycup.example` / `1156` | Starter, past due → payment retry |
+| Lena Duarte | `lena@helixbio.example` / `9034` | Enterprise contract expired → actions blocked, escalated to CSM |
+
+---
+
+## Resilience
+
+| Failure | Detection | Response |
+|---|---|---|
+| Tool error or timeout | 2.5 s timeout per call | 3 attempts with jittered exponential backoff. `tool` events stream every retry. |
+| Tool keeps failing | 3 failed calls | Circuit opens for 20 s and calls fail fast. The model gets `TOOL_UNAVAILABLE` plus guidance and escalates. A `degraded` banner appears in the UI. |
+| Claude timeout or connection error | `APIConnectionTimeoutError` / `APIConnectionError` | The SDK retries once. After that the **fallback planner finishes the same turn** with the same tools and guards. |
+| Rate limit / overload | `RateLimitError` / `InternalServerError` (typed SDK errors, never string matching) | Same handover. The router falls back to heuristics. |
+| Model refusal | `stop_reason: "refusal"` | Server-side `fallbacks: "default"` re-runs the request on a fallback model. If the whole chain refuses, the caller gets a polite reply and an offer of a human. |
+| Caller disconnects or barges in | `request.signal` abort | The Claude stream is cancelled and the partial reply is saved as `interrupted`. |
+| Postgres unreachable | connection error | The vector store falls back to in-process (BM25 + cosine) and sessions to memory. Both are logged. |
+| No API key at all | config | The whole app runs on the deterministic engine. The UI says so. |
+
+The **fault-injection panel** (left rail) adds LLM timeouts, 429s, slow tools and a tool failure rate from 0 to 100%. Faults are injected at the same seam where real failures happen, so you are watching the real recovery code run, not a mock of it.
+
+---
+
+## Voice design
+
+- **Speech to text:** Web Speech API with `continuous` and `interimResults`. Endpointing waits 650 ms after a final result (1.1 s if interim text is still arriving).
+- **Text to speech:** `speechSynthesis`, given complete sentences as soon as they stream in. First audio starts after the first sentence, not after the whole reply.
+- **Barge-in:** a mic `AnalyserNode` with echo cancellation. It watches RMS against an adaptive noise floor, and the threshold is higher while the agent is speaking. Recognition results are ignored while the agent speaks, unless a barge-in fires, so the agent doesn't transcribe its own voice.
+- **Voice prompt:** a mid-conversation `system` message switches the agent to two or three spoken sentences, asking for one thing at a time. `[S#]` tags are removed before speech but kept in the transcript.
+
+---
+
+## Claude usage
+
+- **Agent:** `claude-opus-5-5` with adaptive thinking (`display: "summarized"`, shown in the drawer) and `effort: low` (configurable) to keep voice fast. It runs a manual streaming tool loop and checks `stop_reason` before running tools (`max_tokens`, `refusal`).
+- **Router and judge:** `claude-haiku-5-5` with structured outputs (`zodOutputFormat`) and thinking off, so they are fast and cheap.
+- **Refusal fallback:** server-side `fallbacks: "default"` (beta `server-side-fallback-2026-07-01`) is enabled on the agent call.
+- **Prompt caching:** the top-level system prompt is frozen and cached. Everything that changes per turn (caller identity, plan, pending action, channel) goes in a **mid-conversation `role: "system"` message** after the user turn. That keeps the cached prefix stable and gives operator authority to facts the caller can't forge.
+- **History:** earlier turns are replayed as **text only**, with no thinking blocks. Windowing and summarising older turns therefore can't invalidate a signed thinking block. Within a turn the history is append-only.
+- **Cost:** estimated from `usage` per call, at Opus 5.5 $4/$20, Haiku 5.5 $0.10/$0.50 per million tokens, and cache reads.
+
+---
+
+## Key trade-offs
+
+1. **Browser-native voice instead of a speech-to-speech model.** It needs no key, has zero marginal cost and works on any Chromium or Safari browser. It also reuses *exactly* the same agent, tools and memory as chat, which is what makes cross-channel memory trivial. The cost: recognition quality and voices depend on the browser, Firefox has no recognition, and echo cancellation works best with headphones. The upgrade path is to swap `useVoice` for a streaming STT/TTS provider behind the same `onUtterance` / `speakToken` interface.
+2. **SSE instead of WebSockets.** Each turn is one request and one stream. Aborting the request *is* the interruption signal, and it runs on serverless with no socket server. The cost: client-to-server messages during a turn need a new request, which is fine for this interaction model.
+3. **Local hashed embeddings by default.** Deterministic, free, and needs no network, so `git clone && npm run dev` works offline. They are lexical-semantic, not truly semantic. That is why fusion leans on lexical search (dense weight 0.25) and confidence is calibrated per embedder. Setting `EMBEDDINGS_PROVIDER=voyage` (or `openai`) switches to real embeddings at the same 512 dimensions. The index rebuilds itself when the embedder id changes.
+4. **The code is the policy engine, not the prompt.** Refund windows, caps and contract states live in `registry.ts`. The LLM decides *what* to do and *how to say it*, but it can't talk itself into a $6,000 refund.
+5. **A deterministic fallback engine** costs some duplicated logic (intent rules, an extractive answerer). In return, the system degrades to "less fluent" instead of "down", and it can be demoed with no key at all.
+6. **Lazy indexing on first request.** It needs no migration step and is safe under concurrent cold starts thanks to advisory locks. The first request after a corpus change pays the indexing cost of about 1 second.
+
+---
+
+## Running it
+
+```bash
+npm install
+cp .env.example .env.local    # optional: ANTHROPIC_API_KEY, DATABASE_URL
+npm run dev                   # http://localhost:3000
+```
+
+- With **no env vars**, everything runs in-process: memory vector store, deterministic engine.
+- Adding **`DATABASE_URL`** (Postgres with pgvector, e.g. Neon) creates the schema and builds the index automatically on the first request. `npm run ingest` does it ahead of time.
+- Adding **`ANTHROPIC_API_KEY`** turns on the Claude agent, router and judge.
+- `npm run eval` runs the retrieval and escalation eval.
+
+### Deploying (Vercel)
+
+Import the repo and set `DATABASE_URL`, plus `ANTHROPIC_API_KEY` if you want Claude. The chat route runs on the Node runtime with `maxDuration = 60`, and the knowledge base ships with the function through `outputFileTracingIncludes`. A per-IP token bucket (20 requests/min) stops a public URL from running up an LLM bill.
+
+### Layout
+
+```
+app/api/chat/route.ts         SSE endpoint, abort propagation, rate limit
+app/api/session · health      session restore/reset, status lamps
+lib/server/agent/             orchestrator (state machine), router, verify, fallback planner, prompts
+lib/server/tools/             registry + policy engine, resilience (retry/breaker/chaos), mock CRM
+lib/server/rag/               chunker, embedders, pgvector/memory stores, hybrid retrieval + confidence
+lib/server/memory/            session store (Postgres JSONB, memory fallback)
+lib/client/                   useAgent (SSE reducer), useVoice (STT, TTS, barge-in)
+components/                   Console, Ledger, VoiceDeck, Instruments, Rail
+knowledge/                    12 policy docs (Markdown + front-matter tier tags)
+scripts/                      ingest, eval
+```

@@ -1,0 +1,15 @@
+node_modules
+.next
+out
+.env
+.env.local
+.env*.local
+*.tsbuildinfo
+next-env.d.ts
+.vercel
+.DS_Store
+
+# local tooling / agent files
+.claude/
+AGENTS.md
+CLAUDE.md
