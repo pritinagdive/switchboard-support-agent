@@ -18,6 +18,9 @@ export const config = {
   // so it has its own thresholds, picked on the dev set only.
   confidenceAnswerReranked: num(process.env.CONFIDENCE_ANSWER_RERANKED, 0.6),
   confidenceEscalateReranked: num(process.env.CONFIDENCE_ESCALATE_RERANKED, 0.2),
+  /** GPU TTS service (tts-server/). When set, /api/tts proxies to it; otherwise Kokoro runs in-process. */
+  ttsUrl: (process.env.TTS_URL || "").replace(/\/+$/, ""),
+  ttsSecret: process.env.TTS_SECRET || "",
   enableChaos: (process.env.ENABLE_CHAOS ?? "true") !== "false",
   embedDim: 512,
   maxAgentIterations: 8,

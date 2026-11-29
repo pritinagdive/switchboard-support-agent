@@ -18,3 +18,5 @@ CLAUDE.md
 models/
 
 voice-samples/
+tts-server/.venv/
+__pycache__/

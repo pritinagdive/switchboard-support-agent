@@ -239,7 +239,13 @@ The **fault-injection panel** (left rail) adds LLM timeouts, 429s, slow tools an
 ## Voice design
 
 - **Speech to text:** Web Speech API with `continuous` and `interimResults`. Endpointing waits 650 ms after a final result (1.1 s if interim text is still arriving).
-- **Text to speech: Kokoro-82M on our server.**
+- **Text to speech: Kokoro-82M on our GPU server** (`tts-server/`).
+  - Production runs it as a small FastAPI service on a GPU: Modal by default (`tts-server/modal_app.py`, T4, scales to zero after 5 idle minutes), or any CUDA host via `tts-server/Dockerfile`. `/api/tts` authenticates with `TTS_SECRET` and streams the WAV straight to the browser.
+  - The service uses the official PyTorch Kokoro: same model, same voices. Weights, voices and G2P assets are baked into the image, so cold starts download nothing.
+  - On a laptop CPU it already runs ~6× faster than real time (1.6 s for 10.2 s of audio); on a GPU it's far faster.
+  - If the service is down, `/api/tts` returns 503 in ~0.1 s and the browser voice covers that clip.
+  - Without `TTS_URL` (local dev), the in-process ONNX path below is used.
+- **In-process fallback: Kokoro-82M on the web server's CPU.**
   - `POST /api/tts {text, voice}` runs the int8 ONNX model on the server CPU through onnxruntime-node and returns a 16-bit 24 kHz WAV. Callers download nothing.
   - Locally it synthesises **~2.5× faster than real time**: ~3.9 s for a 10.4 s clip, 0.9 s cold warm-up.
   - The weights (92 MB) and voice files are fetched at build time and ship only with the TTS function. That function is 179 MB, and the chat function is 117 MB, because each one bundles only its own models.
@@ -309,5 +315,6 @@ knowledge/                    12 policy docs (Markdown + front-matter tier tags)
 lib/server/security/          PIN/card redaction, per-account lockout
 lib/server/tts/               Kokoro-82M on the server, WAV encoding (served by app/api/tts)
 scripts/                      ingest, model fetch, eval (dev + held-out sets)
+tts-server/                   GPU TTS service: FastAPI + Kokoro (server.py), Modal deploy, Dockerfile
 tests/                        safety, figure-gate, retrieval and citation regression tests
 ```
