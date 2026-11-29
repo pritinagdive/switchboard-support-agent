@@ -133,6 +133,11 @@ export async function checkCitations(answer: string, sources: Source[], toolEvid
       } else if (score >= CITE_WEAK) {
         check.status = "weak";
         check.reason = "cited source only partly supports this claim";
+      } else if (figures.ok && toolEvidence && lexicalSupport(claim, toolEvidence) >= 0.5) {
+        // a sentence mixing account facts (from tool output) with a policy citation:
+        // backed by the account record, loosely cited — not a hallucination
+        check.status = "weak";
+        check.reason = "account facts from tool output; the cited policy only covers part of the sentence";
       } else {
         check.status = "unsupported";
         check.reason = figures.ok ? "no retrieved source supports this claim" : `figure(s) ${figures.unverified.join(", ")} not in the cited source`;

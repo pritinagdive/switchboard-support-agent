@@ -59,3 +59,10 @@ test("end to end (fallback engine): a cited policy answer gets per-citation chec
   assert.ok(check && check.checks.length > 0, "expected citation checks");
   assert.ok(check.checks.every((c) => c.status !== "phantom" && c.status !== "unsupported"), JSON.stringify(check.checks));
 });
+
+test("a sentence mixing account facts with a policy citation is weak, not unsupported", async () => {
+  const tool = 'get_subscription → {"tier":"pro","billing":"annual","seats":6,"lastCharge":{"date":"2026-11-20","amount":1740,"method":"Visa ending 4242"}} today 2026-11-28';
+  const checks = await checkCitations("Your Pro annual plan with 6 seats was charged $1,740 on 2026-11-20 to your Visa ending 4242 [S2].", SOURCES, tool);
+  assert.equal(checks[0].status, "weak", JSON.stringify(checks[0]));
+  assert.notEqual(citationVerdict(checks), "unsupported");
+});

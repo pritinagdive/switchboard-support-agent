@@ -82,6 +82,8 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
     [
       contextNote(session, voice, !!pin),
       message,
+      // earlier turns are memory: anything said then already passed this gate
+      ...priorHistory.slice(-8).map((h) => h.text),
       ...ctx.retrievals.flatMap((r) => r.results.map((x) => x.chunk.body)),
       ...toolOutputs,
     ].join("\n");
@@ -489,7 +491,7 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
       const span = tracer.start("citations.verify", "guard");
       const sources = ctx.retrievals.flatMap((r) => r.results.map((x) => ({ ref: x.ref, text: x.chunk.body })));
       try {
-        citationChecks = [...phantoms, ...(await checkCitations(out.text, sources, toolOutputs.join("\n")))];
+        citationChecks = [...phantoms, ...(await checkCitations(out.text, sources, [contextNote(session, voice, !!pin), ...toolOutputs].join("\n")))];
       } catch (e) {
         citationChecks = [...phantoms];
         console.error("[citations] check failed", (e as Error).message);

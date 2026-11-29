@@ -40,3 +40,24 @@ test("memory across channels: verified by voice, then 'What plan am I on?' in ch
   assert.match(text, /Pro plan, billed annually, with 6 seats/);
   assert.ok(!events.some((e) => e.type === "tool" && (e as { name: string }).name === "verify_identity"), "should not re-verify");
 });
+
+test("a figure the agent stated in an earlier turn is not withheld when repeated", async () => {
+  const sessionId = `demo_fig_${Math.random().toString(36).slice(2)}`;
+  const run = async (m: string) => {
+    const ev: AgentEvent[] = [];
+    await runTurn({ sessionId, message: m, channel: "chat" }, (e) => ev.push(e), new AbortController().signal);
+    return ev;
+  };
+  await run("I'd like a refund on our annual renewal. My email is maya@lumenlabs.example and my PIN is 4821.");
+  await run("yes");
+  const { NumberGate } = await import("../lib/server/agent/numberGate");
+  const { loadSession } = await import("../lib/server/memory/sessionStore");
+  const s = await loadSession(sessionId);
+  const prior = s.history.map((h) => h.text).join("\n");
+  assert.ok(prior.includes("$1,701.86"));
+  const out: string[] = [];
+  const g = new NumberGate(() => prior, (t) => out.push(t));
+  g.push("As confirmed earlier, your refund of $1,701.86 is on its way. ");
+  g.flush();
+  assert.equal(g.withheld.length, 0);
+});
