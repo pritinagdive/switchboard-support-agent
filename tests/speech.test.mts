@@ -27,6 +27,12 @@ test("neural voice starts at the first clause, then speaks whole sentences", () 
   assert.equal(out[3], "Shall I go ahead?");
 });
 
+test("a long first sentence without an early comma starts after ~8 words", () => {
+  const out = stream("When a subscription ends workspace data is kept for 30 days so the customer can reactivate or export it. Anything else?", true);
+  assert.equal(out[0], "When a subscription ends workspace data is kept");
+  assert.equal(out[1], "for 30 days so the customer can reactivate or export it.");
+});
+
 test("browser voice speaks whole sentences only", () => {
   const out = stream(REPLY, false);
   assert.equal(out[0], "Thanks Maya, you're verified and I've pulled up your plan, which renews yearly.");
