@@ -129,7 +129,7 @@ function reducer(s: State, a: Action): State {
           case "withheld":
             return { ...t, withheld: [...t.withheld, ...e.figures] };
           case "trace":
-            return { ...t, trace: e.trace, engine: e.trace.engine };
+            return { ...t, trace: e.trace, engine: e.trace.engine, model: e.trace.model };
           case "done":
             return { ...t, metrics: e.metrics, live: false, interrupted: e.interrupted };
           default:

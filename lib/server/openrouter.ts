@@ -48,6 +48,11 @@ export class OpenRouterError extends Error {
   }
 }
 
+function withBackup(model: string) {
+  const b = config.openrouterFallbackModel;
+  return b && b !== model ? [model, b] : [model];
+}
+
 function headers() {
   return {
     "content-type": "application/json",
@@ -61,7 +66,8 @@ async function post(body: Record<string, unknown>, signal: AbortSignal | undefin
   const res = await fetch(URL, {
     method: "POST",
     headers: headers(),
-    body: JSON.stringify({ ...body, usage: { include: true } }),
+    // OpenRouter tries the next model in `models` if the first one errors
+    body: JSON.stringify({ ...body, models: withBackup(body.model as string), usage: { include: true } }),
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if (!res.ok) {

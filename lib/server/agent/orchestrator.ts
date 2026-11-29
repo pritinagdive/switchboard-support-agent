@@ -45,6 +45,7 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
   const voice = req.channel === "voice";
   let engine: Engine = llmEnabled() ? "llm" : "fallback";
   const models = activeModels();
+  let activeAgentModel = models.agent; // may switch to the backup model mid-turn
   const steps = new Map<StepId, StepStatus>();
   const setStep = (step: StepId, status: StepStatus, detail?: string) => {
     if (steps.get(step) === status && !detail) return;
@@ -285,7 +286,7 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
         turnId,
         channel: req.channel,
         engine,
-        model: engine === "llm" ? models.agent : "deterministic-planner",
+        model: engine === "llm" ? activeAgentModel : "deterministic-planner",
         intent,
         spans: tracer.spans,
         retrieval: ctx.retrievals.map((r) => ({ query: r.query, hits: r.hits, confidence: r.confidence, band: r.band, reranker: r.reranker, rerankMs: r.rerankMs })),
@@ -406,22 +407,42 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
     promptSnapshot = { system, messages: redactForTrace(messages.slice(1) as never) };
 
     for (let iter = 0; iter < config.maxAgentIterations; iter++) {
-      if (chaos.llmTimeout) throw new InjectedUpstreamError("timeout");
-      if (chaos.rateLimit) throw new InjectedUpstreamError("rate_limit");
-      const span = tracer.start(`agent.step ${iter + 1}`, "llm", { model: models.agent });
-      const r = await streamChat({
-        model: models.agent,
-        messages,
-        tools,
-        maxTokens: 4000,
-        reasoning: { effort: config.agentEffort },
-        onText: (d) => say(d),
-        signal,
-      });
+      const span = tracer.start(`agent.step ${iter + 1}`, "llm", { model: activeAgentModel });
+      let r: Awaited<ReturnType<typeof streamChat>>;
+      try {
+        // fault injection: "LLM timeout" fails the PRIMARY model only (backup takes over);
+        // "rate limit 429" fails the whole provider (deterministic engine takes over)
+        if (chaos.rateLimit) throw new InjectedUpstreamError("rate_limit");
+        if (chaos.llmTimeout && activeAgentModel === models.agent) throw new InjectedUpstreamError("timeout");
+        r = await streamChat({
+          model: activeAgentModel,
+          messages,
+          tools,
+          maxTokens: 4000,
+          reasoning: activeAgentModel.startsWith("deepseek/") ? { effort: config.agentEffort } : undefined,
+          onText: (d) => say(d),
+          signal,
+        });
+      } catch (e) {
+        if (signal.aborted) throw e;
+        const c = classifyUpstreamError(e);
+        tracer.end(span, "error", { error: c.message.slice(0, 120) });
+        const canSwitch = c.retryable && !chaos.rateLimit && models.backup && activeAgentModel !== models.backup && !out.text;
+        if (!canSwitch) throw e;
+        emit({ type: "degraded", cause: c.cause, message: `${c.message} on ${models.agent} — switched to backup model ${models.backup}.` });
+        activeAgentModel = models.backup!;
+        iter--; // retry this step on the backup
+        continue;
+      }
       if (r.reasoning.trim()) reasoning.push(r.reasoning.trim());
       const cost = r.usage.cost ?? 0;
       tracer.addUsage({ input: r.usage.prompt_tokens, output: r.usage.completion_tokens, cacheRead: r.usage.prompt_tokens_details?.cached_tokens ?? 0, cost });
       tracer.end(span, "ok", { in: r.usage.prompt_tokens, out: r.usage.completion_tokens, cost, stop: r.finishReason ?? "", served_by: r.model });
+      if (r.model && !r.model.startsWith(activeAgentModel.split(":")[0]) && r.model.includes(models.backup?.split("/")[1] ?? "~")) {
+        // OpenRouter's own fallback served this call
+        emit({ type: "degraded", cause: "upstream_error", message: `${models.agent} errored at the provider — OpenRouter served this step with ${models.backup}.` });
+        activeAgentModel = models.backup!;
+      }
 
       if (!r.toolCalls.length) {
         if (!out.text.trim() && !r.content.trim()) say("Sorry, I didn't catch that — could you say it another way?");

@@ -6,6 +6,8 @@ export const config = {
   openrouterKey: process.env.OPENROUTER_API_KEY || "",
   openrouterModel: process.env.OPENROUTER_MODEL || "deepseek/deepseek-v4.1-flash",
   openrouterJudgeModel: process.env.OPENROUTER_JUDGE_MODEL || process.env.OPENROUTER_MODEL || "deepseek/deepseek-v4.1-flash",
+  /** backup model when the primary times out, is rate-limited or errors */
+  openrouterFallbackModel: process.env.OPENROUTER_FALLBACK_MODEL || "openai/gpt-4o-mini",
   agentModel: process.env.AGENT_MODEL || "claude-opus-5-5",
   judgeModel: process.env.JUDGE_MODEL || "claude-haiku-5-5",
   agentEffort: (process.env.AGENT_EFFORT || "low") as "low" | "medium" | "high",
@@ -36,5 +38,5 @@ export const llmEnabled = () => llmProvider() !== "none";
 /** model names for the active provider */
 export const activeModels = () =>
   llmProvider() === "openrouter"
-    ? { agent: config.openrouterModel, judge: config.openrouterJudgeModel }
-    : { agent: config.agentModel, judge: config.judgeModel };
+    ? { agent: config.openrouterModel, judge: config.openrouterJudgeModel, backup: config.openrouterFallbackModel }
+    : { agent: config.agentModel, judge: config.judgeModel, backup: null as string | null };

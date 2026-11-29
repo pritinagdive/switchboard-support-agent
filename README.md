@@ -5,7 +5,7 @@ Switchboard is the support desk for **Kiln Workspace**, a fictional SaaS product
 **Live:** https://switchboard-support-agent.vercel.app
 
 ```
-Next.js 16 (App Router) · TypeScript · DeepSeek via OpenRouter (default) or Claude (Opus 5.5 agent, Haiku 5.5 router/judge)
+Next.js 16 (App Router) · TypeScript · DeepSeek v4.1 flash via OpenRouter, GPT-4o mini backup
 Postgres + pgvector (Neon) · bge embeddings + cross-encoder rerank · SSE · Web Speech API voice · zero-key fallback engine
 ```
 
@@ -264,6 +264,11 @@ The **fault-injection panel** (left rail) adds LLM timeouts, 429s, slow tools an
 ## LLM providers
 
 - **OpenRouter (used when `OPENROUTER_API_KEY` is set). The default model is `deepseek/deepseek-v4.1-flash`.** It streams chat completions with OpenAI-style function calling over the same seven tools, with `reasoning: {effort: "low"}` shown in the trace. The router and the grounding judge use JSON mode plus zod validation, and fall back to the heuristics if the JSON is malformed. Cost per call is OpenRouter's own `usage.cost`. 429 and 5xx responses and timeouts map to the same degraded-mode handover as the Anthropic errors.
+- **Backup model: `openai/gpt-4o-mini`, using the same key.** Two layers:
+  - OpenRouter's `models` fallback list covers hard provider errors.
+  - The orchestrator switches a turn to the backup when DeepSeek times out, rate-limits or returns 5xx before any text was streamed. The UI shows "switched to backup model".
+  - If the backup also fails, the deterministic engine finishes the turn.
+  - Fault injection: **LLM timeout** fails only the primary, to demo the backup; **Rate limit 429** fails the whole provider, to demo the deterministic engine.
 - **Anthropic (used when only `ANTHROPIC_API_KEY` is set):** details below.
 - **Neither key set:** the deterministic engine runs everything.
 
