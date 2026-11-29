@@ -2,15 +2,19 @@
 Deploy the TTS service on Modal (GPU, scales to zero when idle):
 
     modal secret create switchboard-tts TTS_SECRET=<long random string>
-    modal deploy tts-server/modal_app.py
+    modal deploy tts-server/modal_app.py                       # GPU (T4) — needs a payment method on Modal
+    TTS_GPU=none modal deploy tts-server/modal_app.py          # 4 dedicated CPU cores instead
 
 Modal prints the URL; set it as TTS_URL (and the same TTS_SECRET) on the web app.
 """
+import os
 import pathlib
 
 import modal
 
 HERE = pathlib.Path(__file__).parent
+GPU = os.environ.get("TTS_GPU", "T4")  # "T4", "L4", ... or "none" for CPU-only
+HARDWARE = {"cpu": 4.0, "memory": 4096} if GPU.lower() == "none" else {"gpu": GPU}
 VOICES = ["af_heart", "af_bella", "af_nicole", "bf_emma", "am_michael", "am_fenrir"]
 
 # Bake model weights, voices and the spaCy/G2P assets into the image so a cold
@@ -36,7 +40,7 @@ app = modal.App("switchboard-tts")
 
 @app.function(
     image=image,
-    gpu="T4",  # Kokoro-82M is tiny; a T4 synthesises a sentence in well under 0.3 s
+    **HARDWARE,  # Kokoro-82M is tiny: a T4 synthesises a sentence in well under 0.3 s
     secrets=[modal.Secret.from_name("switchboard-tts")],
     scaledown_window=300,  # stay warm 5 min after the last request, then scale to zero
     timeout=60,
