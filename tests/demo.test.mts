@@ -30,3 +30,13 @@ test("expired-contract caller gets a customer-facing explanation, not internal n
   assert.match(text, /contract ended on 2026-10-31/);
   assert.match(text, /account team/);
 });
+
+test("memory across channels: verified by voice, then 'What plan am I on?' in chat answers from the account", async () => {
+  const sessionId = `demo_mem_${Math.random().toString(36).slice(2)}`;
+  const events: AgentEvent[] = [];
+  await runTurn({ sessionId, message: "My email is maya@lumenlabs.example and my PIN is 4821.", channel: "voice" }, () => {}, new AbortController().signal);
+  await runTurn({ sessionId, message: "What plan am I on?", channel: "chat" }, (e) => events.push(e), new AbortController().signal);
+  const text = events.filter((e) => e.type === "token").map((e) => (e as { text: string }).text).join("");
+  assert.match(text, /Pro plan, billed annually, with 6 seats/);
+  assert.ok(!events.some((e) => e.type === "tool" && (e as { name: string }).name === "verify_identity"), "should not re-verify");
+});

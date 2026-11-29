@@ -111,6 +111,7 @@ export async function runFallbackPlanner(io: PlannerIO) {
   if (wantsAccount) {
     const action = detectAction(message) ?? session.openRequest ?? null;
     if (action) session.openRequest = action;
+    const wasVerified = !!session.customer;
     if (!session.customer) {
       const email = message.match(EMAIL)?.[0] ?? findInHistory(session, EMAIL);
       const pin = io.ctx.secrets.pin;
@@ -140,7 +141,12 @@ export async function runFallbackPlanner(io: PlannerIO) {
 
     const act = session.openRequest;
     if (!act) {
-      return say(`Thanks ${name}, you're verified. I can see your ${sub.tier} plan (${sub.billing}, ${sub.seats} seats), contract status ${con.status.replace("_", " ")}. What would you like to do?`);
+      const tier = sub.tier[0].toUpperCase() + sub.tier.slice(1);
+      const billing = sub.billing === "contract" ? "on an annual contract" : `billed ${sub.billing === "annual" ? "annually" : "monthly"}`;
+      const status = con.status === "active" ? `your contract is active until ${con.termEnd}` : `your contract status is ${con.status.replace("_", " ")} (term ends ${con.termEnd})`;
+      const summary = `you're on the ${tier} plan, ${billing}, with ${sub.seats} seats, and ${status}.`;
+      // already verified earlier in the session (possibly by voice): no need to re-verify
+      return say(wasVerified ? `${name}, ${summary} Anything you'd like to change?` : `Thanks ${name}, you're verified — ${summary} What would you like to do?`);
     }
     await callTool("get_tier_guide", { topic: "what support can do" });
     const pol = await callTool("search_policies", { query: act.query });

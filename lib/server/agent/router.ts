@@ -36,7 +36,9 @@ function classify(m: string): Route {
   if (SMALL.test(m)) return { intent: "smalltalk", search_query: "", reason: "greeting" };
   const question = /\?\s*$/.test(m) || /^(can|could|do|does|is|are|how|what|when|where|which|why|will)\b/i.test(m);
   const credentials = /@|\bpin\b|\b\d{4}\b|^(yes|yeah|yep|confirm|go ahead|do it|please do)\b/i.test(m);
-  if (credentials || (ACCOUNT.test(m) && !question)) return { intent: "account_action", search_query: m, reason: "account-specific request" };
+  // "what plan am I on?", "when does my contract renew?" — about the caller's own account
+  const status = /\b(am i|i'?m|my|our)\b/i.test(m) && /\b(plan|tier|subscription|seats?|contract|renew\w*|term|billing|account status)\b/i.test(m) && /^(what|which|when|how many|how long|is|are|do|does)\b/i.test(m);
+  if (credentials || status || (ACCOUNT.test(m) && !question)) return { intent: "account_action", search_query: m, reason: status ? "question about own account" : "account-specific request" };
   if (KILN.test(m)) return { intent: "policy_question", search_query: m, reason: "policy vocabulary" };
   return { intent: "out_of_scope", search_query: m, reason: "no Kiln support vocabulary" };
 }
