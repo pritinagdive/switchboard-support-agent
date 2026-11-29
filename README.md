@@ -6,7 +6,7 @@ Switchboard is the support desk for **Kiln Workspace**, a fictional SaaS product
 
 ```
 Next.js 16 (App Router) · TypeScript · Claude (Opus 5.5 agent, Haiku 5.5 router/judge)
-Postgres + pgvector (Neon) · SSE streaming · Web Speech API voice · zero-key fallback engine
+Postgres + pgvector (Neon) · bge embeddings + cross-encoder rerank · SSE · Web Speech API voice · zero-key fallback engine
 ```
 
 ---
@@ -89,29 +89,34 @@ Policies are written as *document → section → rules*, and a support question
 
 The result is 12 documents → 44 chunks, averaging about 90 tokens. Small chunks keep citations precise, and the breadcrumb keeps the context.
 
-### Hybrid retrieval and fusion
+### Two-stage retrieval: hybrid search, then a cross-encoder rerank
 
-- **Dense:** pgvector cosine search (HNSW index) over 512-dimension embeddings.
+**Stage 1 (recall):** hybrid search returns the top 12 candidates.
+- **Dense:** `bge-small-en-v1.5` embeddings (384-d, int8 ONNX, run in-process with transformers.js). They're stored in pgvector (HNSW, cosine) at 512 dimensions, zero-padded, which leaves cosine unchanged. Queries get bge's retrieval instruction prefix; passages don't.
 - **Lexical:** Postgres `tsvector` with section headings weighted `A`, body `B` and doc title `D`, ranked with `ts_rank_cd`. In memory mode, BM25 does this job.
-- **Fusion:** a weighted sum of min-max-normalised dense score, lexical score and *per-chunk query-term coverage*. I started with RRF but dropped it because it throws away score margins. On policy vocabulary, a decisive lexical margin ("past_due", "SCIM", "14 days") is the strongest signal available.
+- **Fusion:** a weighted sum of min-max-normalised dense score, lexical score and per-chunk query-term coverage. I dropped RRF because it throws away score margins, and on policy vocabulary a decisive lexical margin is a strong signal.
+
+**Stage 2 (precision):** a cross-encoder (`ms-marco-MiniLM-L-6-v2`, int8 ONNX) reads the query and each candidate *together* and re-orders the 12. Comparing two vectors that were computed separately can't tell "mentions refunds" apart from "answers this refund question". Reading them together can. It takes about 65 ms on this Mac and about 160–225 ms on Vercel's CPU.
+
+Both models download once from Hugging Face (Xenova ONNX builds, 57 MB total) via `npm run models`, which runs automatically before `dev` and `build`. They ship inside the serverless function, so nothing is downloaded at request time. If they can't load, the store falls back to the hashed embedder and skips reranking, and the reason appears in `/api/health`. `EMBEDDINGS_PROVIDER=voyage` and `RERANKER=voyage` (with `VOYAGE_API_KEY`) swap in Voyage's API models instead.
 
 ### Confidence (what decides whether to escalate)
 
-The fusion score is relative to whatever candidates came back, so it can't be used as a threshold. Confidence blends three signals, and each one catches a different way retrieval fails:
+The fusion score is relative to whatever candidates came back, so it can't be used as a threshold. The cross-encoder's sigmoid output, though, *is* a usable probability that the passage answers the question, so it leads the confidence score:
 
 ```
-confidence = 0.45 · denseNorm   – best cosine, calibrated per embedder (lo/hi)
-           + 0.40 · coverage    – share of the query's content terms present in the top chunks
-           + 0.15 · agreement   – do dense and lexical agree on the winner?
+confidence = 0.65 · rerank      – cross-encoder relevance of the top passage
+           + 0.20 · coverage    – share of the query's content terms present in the top chunks
+           + 0.15 · denseNorm   – best cosine, calibrated per embedder
 ```
 
-| band | rule | behaviour |
+| band | rule (reranked) | behaviour |
 |---|---|---|
-| high | ≥ 0.58 | answer and cite |
-| medium | 0.38 – 0.58 | answer only what the sources say explicitly, offer a human |
-| low | < 0.38 | don't answer; `escalate_to_human` with a summary |
+| high | ≥ 0.60 | answer and cite |
+| medium | 0.20 – 0.60 | answer only what the sources say explicitly, offer a human |
+| low | < 0.20 | don't answer; `escalate_to_human` with a summary |
 
-The thresholds can be set with `CONFIDENCE_ANSWER` and `CONFIDENCE_ESCALATE`. The `search_policies` tool returns the band *and* plain-language guidance to the model (for example "LOW CONFIDENCE: do not guess…"). The orchestrator also enforces escalation in code, in case the model ignores that guidance.
+I picked the thresholds from the dev set alone. There, off-topic questions top out at 0.06, while the weakest valid question scores 0.14. Without a reranker, the older blend and thresholds (0.58 / 0.38) apply. Thresholds can be set through `CONFIDENCE_*` env vars. The `search_policies` tool returns the band *and* plain-language guidance to the model, and the orchestrator also enforces escalation in code.
 
 ### Figure gate: no unverified numbers are shown or spoken
 
@@ -131,16 +136,27 @@ Tested on 19 fallback-engine turns covering all demo flows and 10 policy questio
 
 When a turn finishes, the turn's **evidence** is the retrieved chunks, the tool outputs and the verified account facts. A Haiku 5.5 judge with structured output checks the answer against that evidence and returns `supported | partial | unsupported`. In fallback mode, a lexical/numeric check takes its place: every number in a claim must appear in the evidence, and claim sentences must overlap the evidence by at least 45%. If the verdict is **unsupported**, the agent opens a ticket automatically and tells the caller. The UI shows the verdict and the confidence meter, with tick marks at both thresholds.
 
-### Measured (`npm run eval`, local embedder, 24 in-scope and 10 out-of-scope questions)
+### Measured
 
-```
-in-scope  (24): hit@1 75% · hit@4 96% · answered (not escalated) 92% · mean conf 0.619
-out-scope (10): escalated 100%                                         · mean conf 0.102
-```
+`npm run eval` uses the dev set (24 in-scope and 10 out-of-scope questions; tuning allowed). `npm run eval:holdout` uses the held-out set (12 + 6 questions written after tuning; **never used to tune anything**). Both sets live in `scripts/evalsets.mts`.
 
-The two in-scope questions that got escalated retrieved the right document but scored just under the threshold. That is the safe way to fail.
+| | Dev: before | Dev: after | **Held-out: before** | **Held-out: after** |
+|---|---|---|---|---|
+| hit@1 | 75% | 96% | 58% | **83%** |
+| hit@4 | 96% | 96% | 83% | **92%** |
+| MRR | 0.82 | 0.96 | 0.69 | **0.88** |
+| in-scope answered (not escalated) | 92% | 92% | 67% | **92%** |
+| out-of-scope escalated | 100% | 100% | 67% | **83%** |
+| retrieval p50 (local) | 20 ms | 67 ms | 21 ms | 65 ms |
 
-**Held-out check (`npm run eval:holdout`).** These 18 questions were written *after* tuning and were never used to adjust anything. On them the numbers drop: hit@1 **58%**, hit@4 **83%**, in-scope answered **67%**, out-of-scope escalated **67%**. The development numbers above are optimistic: the synonym map was tuned while looking at them. The two out-of-scope questions that weren't escalated ("integrate Salesforce", "legal advice") matched the support-scope document, which says neither is covered. Claude declines correctly from that source, but the offline engine quotes it anyway. Next steps: real embeddings, a reranker, and a labelled set of about 200 questions with chunk-level labels.
+*Before* = hashed embeddings with no reranker. *After* = bge + cross-encoder.
+
+Held-out failures that remain:
+- *"Do Starter customers get compensation for outages?"* retrieves the refund policy instead of the SLA document, which says Starter has no credits.
+- *"What's included if we buy the biggest plan?"* fails because the small reranker doesn't know "biggest" means Enterprise.
+- *"Can I integrate Kiln with Salesforce?"* scores 0.23, just over the escalation line.
+
+I left these alone instead of tuning against the held-out set. With 18 questions, each one moves a metric by 5–8 points. The next step is a labelled set of about 200 questions, with chunk-level labels, run in CI.
 
 ---
 
@@ -217,7 +233,7 @@ The **fault-injection panel** (left rail) adds LLM timeouts, 429s, slow tools an
 
 1. **Browser-native voice instead of a speech-to-speech model.** It needs no key, has zero marginal cost and works on any Chromium or Safari browser. It also reuses *exactly* the same agent, tools and memory as chat, which is what makes cross-channel memory trivial. The cost: recognition quality and voices depend on the browser, Firefox has no recognition, and echo cancellation works best with headphones. The upgrade path is to swap `useVoice` for a streaming STT/TTS provider behind the same `onUtterance` / `speakToken` interface.
 2. **SSE instead of WebSockets.** Each turn is one request and one stream. Aborting the request *is* the interruption signal, and it runs on serverless with no socket server. The cost: client-to-server messages during a turn need a new request, which is fine for this interaction model.
-3. **Local hashed embeddings by default.** Deterministic, free, and needs no network, so `git clone && npm run dev` works offline. They are lexical-semantic, not truly semantic. That is why fusion leans on lexical search (dense weight 0.25) and confidence is calibrated per embedder. Setting `EMBEDDINGS_PROVIDER=voyage` (or `openai`) switches to real embeddings at the same 512 dimensions. The index rebuilds itself when the embedder id changes.
+3. **Small local models instead of API models by default.** bge-small and a MiniLM cross-encoder run in-process with no key and no per-call cost. The cost: 57 MB of weights in the function, a slower cold start, and lower quality than large hosted models. The small reranker misses some colloquial phrasing, for example "biggest plan" meaning Enterprise. Voyage `voyage-3.5` and `rerank-2.5` are one env var away. A hashed n-gram embedder stays in as the zero-dependency fallback.
 4. **The code is the policy engine, not the prompt.** Refund windows, caps and contract states live in `registry.ts`. The LLM decides *what* to do and *how to say it*, but it can't talk itself into a $6,000 refund.
 5. **A deterministic fallback engine** costs some duplicated logic (intent rules, an extractive answerer). In return, the system degrades to "less fluent" instead of "down", and it can be demoed with no key at all.
 6. **Lazy indexing on first request.** It needs no migration step and is safe under concurrent cold starts thanks to advisory locks. The first request after a corpus change pays the indexing cost of about 1 second.
@@ -249,12 +265,12 @@ app/api/chat/route.ts         SSE endpoint, abort propagation, rate limit
 app/api/session · health      session restore/reset, status lamps
 lib/server/agent/             orchestrator (state machine), router, verify, fallback planner, prompts
 lib/server/tools/             registry + policy engine, resilience (retry/breaker/chaos), mock CRM
-lib/server/rag/               chunker, embedders, pgvector/memory stores, hybrid retrieval + confidence
+lib/server/rag/               chunker, embedders (bge / hash / Voyage), cross-encoder reranker, pgvector/memory stores, retrieval + confidence
 lib/server/memory/            session store (Postgres JSONB, memory fallback)
 lib/client/                   useAgent (SSE reducer), useVoice (STT, TTS, barge-in)
 components/                   Console, Ledger, VoiceDeck, Instruments, Rail
 knowledge/                    12 policy docs (Markdown + front-matter tier tags)
 lib/server/security/          PIN/card redaction, per-account lockout
-scripts/                      ingest, eval, held-out eval
-tests/                        safety + figure-gate regression tests
+scripts/                      ingest, model fetch, eval (dev + held-out sets)
+tests/                        safety, figure-gate and retrieval regression tests
 ```

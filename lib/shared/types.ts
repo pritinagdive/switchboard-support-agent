@@ -49,6 +49,7 @@ export interface RetrievalHit {
   dense: number;
   lexical: number;
   fused: number;
+  rerank: number | null;
   used: boolean;
 }
 
@@ -70,7 +71,7 @@ export interface TurnTrace {
   model: string;
   intent?: string;
   spans: SpanRecord[];
-  retrieval: { query: string; hits: RetrievalHit[]; confidence: number; band: string }[];
+  retrieval: { query: string; hits: RetrievalHit[]; confidence: number; band: string; reranker?: string | null; rerankMs?: number }[];
   prompt: { system: string; messages: unknown[] } | null;
   reasoning: string[];
   metrics: TurnMetrics;

@@ -11,13 +11,17 @@
     "ingest": "tsx --env-file-if-exists=.env.local scripts/ingest.mts",
     "eval": "tsx --env-file-if-exists=.env.local scripts/eval.mts",
     "test": "tsx --test tests/*.test.mts",
-    "eval:holdout": "tsx --env-file-if-exists=.env.local scripts/holdout.mts"
+    "eval:holdout": "tsx --env-file-if-exists=.env.local scripts/eval.mts --holdout",
+    "models": "tsx scripts/fetch-models.mts",
+    "prebuild": "tsx scripts/fetch-models.mts",
+    "predev": "tsx scripts/fetch-models.mts"
   },
   "engines": {
     "node": ">=22"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",
+    "@huggingface/transformers": "^4.3.2",
     "next": "^16.4.6",
     "pg": "^8.23.1",
     "react": "^19.3.1",

@@ -238,6 +238,11 @@ function RetrievalView({ turn }: { turn: Turn }) {
             <span>
               confidence <b>{q.confidence.toFixed(3)}</b> ({q.band})
             </span>
+            {q.reranker && (
+              <span>
+                reranked by <b>{q.reranker}</b> in {q.rerankMs}ms
+              </span>
+            )}
           </div>
           <table className="rtable">
             <thead>
@@ -247,6 +252,7 @@ function RetrievalView({ turn }: { turn: Turn }) {
                 <th className="num">dense</th>
                 <th className="num">lexical</th>
                 <th className="num">fused</th>
+                <th className="num">rerank</th>
               </tr>
             </thead>
             <tbody>
@@ -266,6 +272,7 @@ function RetrievalView({ turn }: { turn: Turn }) {
                     <span className="minibar" style={{ width: Math.max(2, h.fused * 40) }} />
                     {h.fused.toFixed(3)}
                   </td>
+                  <td className="num">{h.rerank === null || h.rerank === undefined ? "—" : h.rerank.toFixed(3)}</td>
                 </tr>
               ))}
             </tbody>

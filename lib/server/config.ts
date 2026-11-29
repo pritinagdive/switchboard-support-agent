@@ -7,11 +7,17 @@ export const config = {
   agentEffort: (process.env.AGENT_EFFORT || "low") as "low" | "medium" | "high",
   llmTimeoutMs: num(process.env.LLM_TIMEOUT_MS, 25_000),
   databaseUrl: process.env.DATABASE_URL || "",
-  embeddingsProvider: (process.env.EMBEDDINGS_PROVIDER || "local") as "voyage" | "openai" | "local",
+  embeddingsProvider: (process.env.EMBEDDINGS_PROVIDER || "local") as "voyage" | "openai" | "local" | "hash",
+  /** local = in-process cross-encoder · voyage = rerank-2.5 API · none */
+  reranker: (process.env.RERANKER || "local") as "local" | "voyage" | "none",
   voyageKey: process.env.VOYAGE_API_KEY || "",
   openaiKey: process.env.OPENAI_API_KEY || "",
   confidenceAnswer: num(process.env.CONFIDENCE_ANSWER, 0.58),
   confidenceEscalate: num(process.env.CONFIDENCE_ESCALATE, 0.38),
+  // The reranker-led confidence has a different scale (cross-encoder probabilities),
+  // so it has its own thresholds, picked on the dev set only.
+  confidenceAnswerReranked: num(process.env.CONFIDENCE_ANSWER_RERANKED, 0.6),
+  confidenceEscalateReranked: num(process.env.CONFIDENCE_ESCALATE_RERANKED, 0.2),
   enableChaos: (process.env.ENABLE_CHAOS ?? "true") !== "false",
   embedDim: 512,
   maxAgentIterations: 8,

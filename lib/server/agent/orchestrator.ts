@@ -264,7 +264,7 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
         model: engine === "claude" ? config.agentModel : "deterministic-planner",
         intent,
         spans: tracer.spans,
-        retrieval: ctx.retrievals.map((r) => ({ query: r.query, hits: r.hits, confidence: r.confidence, band: r.band })),
+        retrieval: ctx.retrievals.map((r) => ({ query: r.query, hits: r.hits, confidence: r.confidence, band: r.band, reranker: r.reranker, rerankMs: r.rerankMs })),
         prompt: promptSnapshot,
         reasoning,
         metrics,
@@ -378,7 +378,8 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
     }
     const gated = gate.withheld.length > 0;
     const conf = ctx.retrievals.length ? Math.max(...ctx.retrievals.map((r) => r.confidence)) : null;
-    const band = conf === null ? "n/a" : conf >= config.confidenceAnswer ? "high" : conf >= config.confidenceEscalate ? "medium" : "low";
+    const best = ctx.retrievals.reduce<(typeof ctx.retrievals)[number] | null>((a, r) => (!a || r.confidence > a.confidence ? r : a), null);
+    const band = best ? best.band : "n/a";
     const escalated = ctx.escalations.length > 0;
     const checkable = out.text.length > 40 && !escalated && route.intent !== "smalltalk" && route.intent !== "out_of_scope" && route.intent !== "human_handoff" && (ctx.citations.length > 0 || toolOutputs.length > 0);
     if (!checkable) {

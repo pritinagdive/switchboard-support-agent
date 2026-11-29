@@ -13,3 +13,6 @@ next-env.d.ts
 .claude/
 AGENTS.md
 CLAUDE.md
+
+# local model weights (fetched by `npm run models`)
+models/

@@ -1,5 +1,6 @@
 import { config } from "../config";
 import { fnv1a, terms } from "./text";
+import { BGE_QUERY_PREFIX, localEmbed } from "./localModels";
 
 // Pluggable embeddings. All providers emit L2-normalised vectors of config.embedDim
 // (512) so the pgvector column never changes shape; the provider id is stored next
@@ -24,7 +25,7 @@ const normalise = (v: number[]) => {
  * map it handles paraphrase well enough for a policy corpus, costs nothing, needs
  * no network and is reproducible in tests.
  */
-export const localEmbedder: Embedder = {
+export const hashEmbedder: Embedder = {
   id: "local-hash-ngram-v2",
   calibration: { lo: 0.12, hi: 0.5 },
   async embed(texts) {
@@ -84,8 +85,24 @@ const openaiEmbedder: Embedder = {
   },
 };
 
+/**
+ * bge-small-en-v1.5 run in-process (ONNX int8). 384-d vectors are zero-padded to the
+ * table's 512 dims — padding doesn't change cosine similarity of normalised vectors.
+ * Queries get bge's retrieval instruction prefix; passages don't.
+ */
+export const bgeEmbedder: Embedder = {
+  id: "bge-small-en-v1.5-q8",
+  calibration: { lo: 0.55, hi: 0.85 },
+  async embed(texts, kind) {
+    const vecs = await localEmbed(kind === "query" ? texts.map((t) => BGE_QUERY_PREFIX + t) : texts);
+    return vecs.map((v) => (v.length < config.embedDim ? [...v, ...new Array(config.embedDim - v.length).fill(0)] : v.slice(0, config.embedDim)));
+  },
+};
+
+/** Preferred embedder from config. The store falls back to the hashed embedder if it can't load. */
 export function getEmbedder(): Embedder {
   if (config.embeddingsProvider === "voyage" && config.voyageKey) return voyageEmbedder;
   if (config.embeddingsProvider === "openai" && config.openaiKey) return openaiEmbedder;
-  return localEmbedder;
+  if (config.embeddingsProvider === "hash") return hashEmbedder;
+  return bgeEmbedder;
 }

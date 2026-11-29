@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { chunkDocument, type Chunk } from "./chunker";
-import { getEmbedder, type Embedder } from "./embed";
+import { getEmbedder, hashEmbedder, type Embedder } from "./embed";
 import { cosine, fnv1a, terms, tokenize } from "./text";
 import { ensureSchema, getPool } from "../db";
 
@@ -12,6 +12,8 @@ export interface ScoredChunk {
 
 export interface VectorStore {
   kind: "pgvector" | "memory";
+  /** the embedder the index was built with (queries must use the same one) */
+  embedder: Embedder;
   dense(q: number[], tiers: string[], k: number): Promise<ScoredChunk[]>;
   lexical(query: string, tiers: string[], k: number): Promise<ScoredChunk[]>;
   info(): { chunks: number; embedder: string; kind: string; indexVersion: string };
@@ -32,6 +34,7 @@ function indexVersion(chunks: Chunk[], embedder: Embedder) {
 // ── in-memory store (BM25 + brute-force cosine) ──────────────────────────────
 class MemoryStore implements VectorStore {
   kind = "memory" as const;
+  embedder!: Embedder;
   private vecs: number[][] = [];
   private tf: Map<string, number>[] = [];
   private df = new Map<string, number>();
@@ -42,6 +45,7 @@ class MemoryStore implements VectorStore {
     private version: string,
   ) {}
   async build(embedder: Embedder) {
+    this.embedder = embedder;
     this.vecs = await embedder.embed(
       this.chunks.map((c) => c.content),
       "document",
@@ -127,6 +131,7 @@ const rowToChunk = (r: Row): Chunk => ({
 class PgStore implements VectorStore {
   kind = "pgvector" as const;
   constructor(
+    public embedder: Embedder,
     private count: number,
     private embedderId: string,
     private version: string,
@@ -209,7 +214,7 @@ async function buildPgStore(chunks: Chunk[], embedder: Embedder, version: string
     }
   }
   const n = await pool.query<{ n: string }>("select count(*)::text as n from kb_chunks_v3");
-  return new PgStore(Number(n.rows[0].n), embedder.id, version);
+  return new PgStore(embedder, Number(n.rows[0].n), embedder.id, version);
 }
 
 const g = globalThis as unknown as { __store?: Promise<VectorStore>; __storeError?: string };
@@ -218,7 +223,14 @@ const g = globalThis as unknown as { __store?: Promise<VectorStore>; __storeErro
 export function getStore(): Promise<VectorStore> {
   if (!g.__store) {
     g.__store = (async () => {
-      const embedder = getEmbedder();
+      let embedder = getEmbedder();
+      try {
+        await embedder.embed(["warm-up"], "query");
+      } catch (e) {
+        console.error(`[rag] embedder ${embedder.id} unavailable (${(e as Error).message}); falling back to ${hashEmbedder.id}`);
+        g.__storeError = `embedder fallback: ${(e as Error).message}`.slice(0, 200);
+        embedder = hashEmbedder;
+      }
       const chunks = loadCorpus();
       const version = indexVersion(chunks, embedder);
       if (getPool()) {

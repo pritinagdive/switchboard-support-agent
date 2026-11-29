@@ -1,5 +1,5 @@
 import { config } from "../config";
-import { getEmbedder } from "./embed";
+import { getReranker } from "./rerank";
 import { getStore } from "./store";
 import { terms } from "./text";
 import type { Chunk } from "./chunker";
@@ -11,6 +11,8 @@ export interface RetrievedChunk {
   dense: number;
   lexical: number;
   fused: number;
+  /** cross-encoder relevance 0..1 (undefined when no reranker ran) */
+  rerank?: number;
 }
 
 export interface RetrievalResult {
@@ -19,7 +21,10 @@ export interface RetrievalResult {
   results: RetrievedChunk[];
   confidence: number;
   band: "high" | "medium" | "low";
-  signals: { denseNorm: number; coverage: number; agreement: number };
+  thresholds: { answer: number; escalate: number };
+  signals: { denseNorm: number; coverage: number; agreement: number; rerankTop: number | null };
+  reranker: string | null;
+  rerankMs: number;
   hits: RetrievalHit[];
   ms: number;
 }
@@ -27,7 +32,20 @@ export interface RetrievalResult {
 // Weight of the dense signal in the convex fusion. The local hashed embedder is
 // noisier than lexical search on policy vocabulary, so it gets less say.
 const weights = (id: string) =>
-  id.startsWith("local") ? { dense: 0.25, lexical: 0.45, coverage: 0.3 } : { dense: 0.55, lexical: 0.3, coverage: 0.15 };
+  id.startsWith("local-hash") ? { dense: 0.25, lexical: 0.45, coverage: 0.3 } : { dense: 0.5, lexical: 0.3, coverage: 0.2 };
+
+/** confidence blend when a reranker ran (tuned on the dev set only; see README) */
+export const RERANK_CONF = { rerank: 0.65, coverage: 0.2, dense: 0.15 };
+
+export const thresholdsFor = (reranked: boolean) =>
+  reranked
+    ? { answer: config.confidenceAnswerReranked, escalate: config.confidenceEscalateReranked }
+    : { answer: config.confidenceAnswer, escalate: config.confidenceEscalate };
+
+let rerankDisabledUntil = 0;
+
+/** how many first-stage candidates the cross-encoder re-scores */
+const RERANK_POOL = 12;
 
 /**
  * Hybrid retrieval: dense (pgvector cosine) + lexical (Postgres FTS / BM25),
@@ -49,7 +67,7 @@ export async function retrieve(
 ): Promise<RetrievalResult> {
   const t0 = performance.now();
   const store = await getStore();
-  const embedder = getEmbedder();
+  const embedder = store.embedder;
   const k = opts.k ?? 4;
   const tiers = opts.tier ? ["all", opts.tier] : [];
 
@@ -77,6 +95,27 @@ export async function retrieve(
   }
   all.sort((a, b) => b.fused - a.fused);
 
+  // ── stage 2: cross-encoder rerank of the top candidates ──
+  const reranker = Date.now() < rerankDisabledUntil ? null : getReranker();
+  let rerankMs = 0;
+  let rerankerId: string | null = null;
+  if (reranker && all.length) {
+    const pool = all.slice(0, RERANK_POOL);
+    const r0 = performance.now();
+    try {
+      const scores = await reranker.score(query, pool.map((r) => r.chunk.content));
+      pool.forEach((r, i) => (r.rerank = scores[i]));
+      // order by reranker; fused score only breaks near-ties
+      pool.sort((a, b) => b.rerank! + 0.05 * b.fused - (a.rerank! + 0.05 * a.fused));
+      all.splice(0, pool.length, ...pool);
+      rerankerId = reranker.id;
+    } catch (e) {
+      console.error("[rag] reranker failed, using first-stage order for 5 min:", (e as Error).message);
+      rerankDisabledUntil = Date.now() + 5 * 60_000;
+    }
+    rerankMs = Math.round(performance.now() - r0);
+  }
+
   const top = all.slice(0, k);
   const offset = opts.refOffset ?? 0;
   top.forEach((r, i) => (r.ref = `S${offset + i + 1}`));
@@ -92,8 +131,14 @@ export async function retrieve(
   const inDense = dense.slice(0, 3).some((d) => d.chunk.id === winner);
   const inLex = lexical.slice(0, 3).some((l) => l.chunk.id === winner);
   const agreement = inDense && inLex ? 1 : inDense || inLex ? 0.5 : 0;
-  const confidence = top.length ? Number((0.45 * denseNorm + 0.4 * coverage + 0.15 * agreement).toFixed(3)) : 0;
-  const band = confidence >= config.confidenceAnswer ? "high" : confidence >= config.confidenceEscalate ? "medium" : "low";
+  const rerankTop = top[0]?.rerank ?? null;
+  const confidence = !top.length
+    ? 0
+    : rerankTop !== null
+      ? Number((RERANK_CONF.rerank * rerankTop + RERANK_CONF.coverage * coverage + RERANK_CONF.dense * denseNorm).toFixed(3))
+      : Number((0.45 * denseNorm + 0.4 * coverage + 0.15 * agreement).toFixed(3));
+  const th = thresholdsFor(rerankTop !== null);
+  const band = confidence >= th.answer ? "high" : confidence >= th.escalate ? "medium" : "low";
 
   const topIds = new Set(top.map((r) => r.chunk.id));
   const hits: RetrievalHit[] = all.slice(0, 8).map((r) => ({
@@ -104,6 +149,7 @@ export async function retrieve(
     dense: Number(r.dense.toFixed(3)),
     lexical: Number(r.lexical.toFixed(3)),
     fused: Number(r.fused.toFixed(3)),
+    rerank: r.rerank === undefined ? null : Number(r.rerank.toFixed(3)),
     used: topIds.has(r.chunk.id),
   }));
 
@@ -113,7 +159,10 @@ export async function retrieve(
     results: top,
     confidence,
     band,
-    signals: { denseNorm: Number(denseNorm.toFixed(3)), coverage: Number(coverage.toFixed(3)), agreement },
+    thresholds: th,
+    signals: { denseNorm: Number(denseNorm.toFixed(3)), coverage: Number(coverage.toFixed(3)), agreement, rerankTop: rerankTop === null ? null : Number(rerankTop.toFixed(3)) },
+    reranker: rerankerId,
+    rerankMs,
     hits,
     ms: Math.round(performance.now() - t0),
   };

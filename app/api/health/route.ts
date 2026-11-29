@@ -1,5 +1,7 @@
 import { config, llmEnabled } from "@/lib/server/config";
 import { getStore, storeError } from "@/lib/server/rag/store";
+import { getReranker } from "@/lib/server/rag/rerank";
+import { thresholdsFor } from "@/lib/server/rag/retrieve";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,7 +17,8 @@ export async function GET() {
   return Response.json({
     llm: llmEnabled() ? { engine: "claude", agent: config.agentModel, judge: config.judgeModel, effort: config.agentEffort } : { engine: "fallback", reason: "no ANTHROPIC_API_KEY" },
     rag,
-    thresholds: { answer: config.confidenceAnswer, escalate: config.confidenceEscalate },
+    reranker: getReranker()?.id ?? null,
+    thresholds: thresholdsFor(getReranker() !== null),
     chaosEnabled: config.enableChaos,
   });
 }

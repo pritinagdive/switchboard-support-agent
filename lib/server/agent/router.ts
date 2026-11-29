@@ -15,7 +15,7 @@ export type Route = z.infer<typeof RouteSchema>;
 const ACCOUNT = /\b(my|our)\b.*\b(refund|credit|seat|cancel|invoice|charge|payment|card|mfa|2fa|account|plan|subscription|contract|renew)|\b(refund|reset|retry|cancel|upgrade|downgrade|add|remove)\b.*\b(me|my|our|seats?)\b|@|\bpin\b|\b\d{4}\b|^(yes|yeah|yep|confirm|go ahead|do it|please do)\b/i;
 const HUMAN = /\b(human|real person|agent|representative|someone|manager|talk to a person|speak to)\b/i;
 const SMALL = /^(hi|hello|hey|thanks|thank you|cheers|good (morning|afternoon|evening)|ok|cool)[!. ]*$/i;
-const KILN = /\b(kiln|claim|workspace|plan|tier|starter|pro|enterprise|billing|bill|invoice|refund|credit|sla|uptime|outage|downtime|seat|cancel|contract|renew|mfa|2fa|sso|scim|export|retention|delete|payment|card|charge|account|password|login|locked|support|csm|price|cost)\b/i;
+const KILN = /\b(kiln|claim|workspace|plan|tier|starter|pro|enterprise|billing|bill|invoice|refund|credit|sla|uptime|outage|downtime|seat|cancel|contract|renew|mfa|2fa|sso|scim|export|retention|delete|payment|card|charge|account|password|login|locked|support|csm|price|cost)(?:s|es|d|ed|ing|ling|ment)?\b/i; // word forms too: charged, refunds, cancelling
 
 /** Deterministic router used offline and whenever Claude is degraded. */
 export function heuristicRoute(message: string, recent: HistoryItem[] = []): Route {
