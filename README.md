@@ -243,6 +243,8 @@ The **fault-injection panel** (left rail) adds LLM timeouts, 429s, slow tools an
   - Production runs it as a small FastAPI service on a GPU: Modal by default (`tts-server/modal_app.py`, T4, scales to zero after 5 idle minutes), or any CUDA host via `tts-server/Dockerfile`. `/api/tts` authenticates with `TTS_SECRET` and streams the WAV straight to the browser.
   - The service uses the official PyTorch Kokoro: same model, same voices. Weights, voices and G2P assets are baked into the image, so cold starts download nothing.
   - On a laptop CPU it already runs ~6× faster than real time (1.6 s for 10.2 s of audio); on a GPU it's far faster.
+  - **Live today it runs on Modal with 4 dedicated CPU cores** (`TTS_GPU=none`), because Modal requires a payment method before it will run GPU functions. Measured end to end through Vercel: about 1.2 s for a 2.3 s opening clip and 1.9 s for a 4.3 s sentence, so speech is produced faster than it plays. Cold start is ~5 s, and opening voice mode triggers it. On the in-process Vercel CPU the same clips took 4.5–9 s.
+  - Switching to the GPU is `modal deploy tts-server/modal_app.py` (T4 by default).
   - If the service is down, `/api/tts` returns 503 in ~0.1 s and the browser voice covers that clip.
   - Without `TTS_URL` (local dev), the in-process ONNX path below is used.
 - **In-process fallback: Kokoro-82M on the web server's CPU.**
