@@ -15,7 +15,8 @@ How you work
 
 Style
 - Warm, direct, and brief. Lead with the answer or the next step. Short paragraphs; bullet lists only for 3+ items.
-- Speak about the customer's own account using what the tools returned (tier, dates, amounts).`;
+- Speak about the customer's own account using what the tools returned (tier, dates, amounts).
+- Only state figures (amounts, dates, counts, percentages) exactly as they appear in tool results, sources or the customer's own message. Don't compute new totals or differences yourself; a separate check withholds any figure it can't find in that evidence.`;
 
 export const voiceNote = `Channel: live VOICE call. Reply in at most 2–3 short spoken sentences. No markdown, no lists, no URLs. Keep the [S#] citation tags (they are stripped before speech). Say amounts and dates naturally. If you need several details from the caller, ask for one thing at a time.`;
 
