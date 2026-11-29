@@ -23,7 +23,11 @@ const toNumber = (raw: string) => Number(raw.replace(/[$,%]/g, ""));
 
 /** Figures a sentence asserts (citation tags and list markers removed; tiny counts ignored). */
 export function figuresIn(sentence: string): string[] {
-  const s = sentence.replace(/\[S\d+\]/g, "").replace(/^\s*\d+[.)]\s+/gm, "");
+  const s = sentence
+    .replace(/\[S\d+\]/g, "")
+    .replace(/^\s*\d+[.)]\s+/gm, "")
+    // format descriptors ("4-digit PIN") describe a shape, not a fact to verify
+    .replace(/\b\d+-(digit|character|letter)s?\b/gi, "");
   return (s.match(NUMBER) ?? []).filter((raw) => {
     const n = toNumber(raw);
     if (!Number.isFinite(n)) return false;

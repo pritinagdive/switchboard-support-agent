@@ -87,3 +87,8 @@ test("end to end (fallback engine): a real refund preview keeps every figure and
   assert.ok(text.includes("$38.14"), text);
   assert.equal(events.filter((e) => e.type === "withheld").length, 0);
 });
+
+test("format descriptors like '4-digit PIN' are not treated as claims; '14-day window' still is", () => {
+  assert.equal(checkSentence("Please share your email and 4-digit support PIN.", "no numbers here").ok, true);
+  assert.equal(checkSentence("You're inside the 14-day window.", "no numbers here").ok, false);
+});
