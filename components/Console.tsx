@@ -172,7 +172,16 @@ export default function Console() {
             onInterrupt={voice.bargeIn}
             getWaveform={voice.getWaveform}
             agentLevel={voice.agentLevel}
+            getAgentWaveform={voice.getAgentWaveform}
             lastAgentLine={lastSentence}
+            engine={voice.engine}
+            setEngine={voice.setEngine}
+            kokoro={voice.kokoro}
+            kokoroVoice={voice.kokoroVoice}
+            setKokoroVoice={voice.setKokoroVoice}
+            kokoroMode={voice.kokoroMode}
+            setKokoroMode={voice.setKokoroMode}
+            preview={voice.preview}
           />
         )}
         <div className="ledger" ref={ledgerRef}>

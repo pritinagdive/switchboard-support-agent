@@ -1,11 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { takeSpeechChunks } from "./speechChunks";
+import { KokoroVoice, gpuAvailable, type KokoroMode, type KokoroStatus, type KokoroVoiceId } from "./kokoroVoice";
 
-// Browser-native real-time voice:
+// Real-time voice:
 //   • Web Speech API recognition (continuous, interim results) → live transcript
 //   • getUserMedia + AnalyserNode → real mic waveform and energy-based barge-in
-//   • speechSynthesis, fed sentence-by-sentence while tokens stream → low first-audio latency
+//   • Kokoro-82M neural TTS in a Web Worker, fed sentence-by-sentence while tokens
+//     stream (falls back to the browser's speechSynthesis while loading / if unavailable)
 // Barge-in: if the caller's mic energy stays above an adaptive threshold while the
 // agent is speaking, TTS is cancelled and the in-flight turn is aborted server-side.
 
@@ -33,6 +36,9 @@ const getSR = (): (new () => SR) | null => {
 const cleanForSpeech = (t: string) =>
   t
     .replace(/\[S\d+\]/g, "")
+    .replace(/(\d)\s*[–—]\s*(\d)/g, "$1 to $2") // "5–7 days" → "5 to 7 days"
+    .replace(/(\d)%/g, "$1 percent")
+    .replace(/›/g, ",")
     .replace(/[*_`#>]/g, "")
     .replace(/\s+—\s+/g, ", ")
     .replace(/\s{2,}/g, " ")
@@ -66,7 +72,41 @@ export function useVoice(opts: { onUtterance: (text: string) => void; onBargeIn:
   const speakingCount = useRef(0);
   const voiceRef = useRef<SpeechSynthesisVoice | null>(null);
   const raf = useRef<number>(0);
+  const agentBuf = useRef<Float32Array<ArrayBuffer> | null>(typeof window !== "undefined" ? new Float32Array(1024) : null);
   const muteRecognitionUntil = useRef(0);
+
+  // ── neural voice (Kokoro) ──
+  type Engine = "kokoro" | "browser";
+  const [engine, setEngineState] = useState<Engine>("kokoro");
+  const engineRef = useRef<Engine>("kokoro");
+  const [kokoro, setKokoro] = useState<{ status: KokoroStatus; pct?: number; error?: string; loadMs?: number; lastGenMs?: number }>({ status: "idle" });
+  const [kokoroVoice, setKokoroVoiceState] = useState<KokoroVoiceId>("af_heart");
+  const [kokoroMode, setKokoroModeState] = useState<KokoroMode>("cpu");
+  const modeRef = useRef<KokoroMode>("cpu");
+  const firstChunk = useRef(true); // the first chunk of a reply is cut short to start audio sooner
+  // default to the fast GPU engine where WebGPU exists (decided after mount: no SSR mismatch)
+  useEffect(() => {
+    if (gpuAvailable()) {
+      modeRef.current = "gpu";
+      setKokoroModeState("gpu");
+    }
+  }, []);
+  const kv = useRef<KokoroVoice | null>(null);
+  if (!kv.current && typeof window !== "undefined")
+    kv.current = new KokoroVoice({
+      onStatus: (status, info) => setKokoro((k) => ({ ...k, status, ...info })),
+      onStart: () => {
+        if (active.current && stateRef.current !== "interrupted") setState("speaking");
+      },
+      onIdle: () => {
+        if (active.current && stateRef.current === "speaking" && speakingCount.current === 0) {
+          muteRecognitionUntil.current = performance.now() + 350;
+          setState("listening");
+        }
+      },
+      onSentence: ({ genMs }) => setKokoro((k) => ({ ...k, lastGenMs: genMs })),
+    });
+  const useKokoro = () => engineRef.current === "kokoro" && kv.current?.status === "ready";
 
   useEffect(() => {
     setSupported({ recognition: !!getSR(), synthesis: typeof window !== "undefined" && "speechSynthesis" in window });
@@ -86,14 +126,18 @@ export function useVoice(opts: { onUtterance: (text: string) => void; onBargeIn:
   // ── TTS ──
   const stopSpeaking = useCallback(() => {
     ttsBuf.current = "";
+    firstChunk.current = true;
     speakingCount.current = 0;
+    kv.current?.stop();
     window.speechSynthesis?.cancel();
     agentLevel.current = 0;
   }, []);
 
   const enqueue = useCallback((raw: string) => {
     const text = cleanForSpeech(raw);
-    if (!text || !window.speechSynthesis) return;
+    if (!text) return;
+    if (useKokoro() && kv.current!.speak(text)) return;
+    if (!window.speechSynthesis) return;
     const u = new SpeechSynthesisUtterance(text);
     if (voiceRef.current) u.voice = voiceRef.current;
     u.rate = 1.04;
@@ -120,26 +164,20 @@ export function useVoice(opts: { onUtterance: (text: string) => void; onBargeIn:
     (t: string) => {
       if (!active.current) return;
       ttsBuf.current += t;
-      // speak complete sentences as soon as they arrive
-      const m = ttsBuf.current.match(/^([\s\S]*?[.!?])(\s+)([\s\S]*)$/);
-      if (m && m[1].length > 12) {
-        enqueue(m[1]);
-        ttsBuf.current = m[3];
-      } else if (ttsBuf.current.length > 220) {
-        const cut = ttsBuf.current.lastIndexOf(",", 200);
-        const at = cut > 60 ? cut + 1 : 200;
-        enqueue(ttsBuf.current.slice(0, at));
-        ttsBuf.current = ttsBuf.current.slice(at);
-      }
+      const r = takeSpeechChunks(ttsBuf.current, { first: firstChunk.current, neural: !!useKokoro() });
+      r.chunks.forEach((c) => enqueue(c));
+      ttsBuf.current = r.rest;
+      firstChunk.current = r.first;
     },
     [enqueue],
   );
 
   const flushSpeech = useCallback(() => {
+    firstChunk.current = true;
     if (!active.current) return;
     if (ttsBuf.current.trim()) enqueue(ttsBuf.current);
     ttsBuf.current = "";
-    if (speakingCount.current === 0 && stateRef.current !== "interrupted") setState("listening");
+    if (speakingCount.current === 0 && !kv.current?.busy && stateRef.current !== "interrupted") setState("listening");
   }, [enqueue]);
 
   const setThinking = useCallback(() => {
@@ -163,6 +201,12 @@ export function useVoice(opts: { onUtterance: (text: string) => void; onBargeIn:
       const rms = Math.sqrt(sum / a.buf.length);
       callerLevel.current = rms;
       const speaking = stateRef.current === "speaking";
+      // real output level for the agent trace when the neural voice is playing
+      if (kv.current?.busy && agentBuf.current && kv.current.waveform(agentBuf.current)) {
+        let s2 = 0;
+        for (let i = 0; i < agentBuf.current.length; i++) s2 += agentBuf.current[i] * agentBuf.current[i];
+        agentLevel.current = Math.min(1, Math.sqrt(s2 / agentBuf.current.length) * 6);
+      }
       if (!speaking) noiseFloor.current = noiseFloor.current * 0.995 + Math.min(rms, 0.05) * 0.005;
       const threshold = Math.max(speaking ? 0.075 : 0.03, noiseFloor.current * (speaking ? 5 : 3));
       if (speaking && rms > threshold) {
@@ -234,6 +278,9 @@ export function useVoice(opts: { onUtterance: (text: string) => void; onBargeIn:
 
   const start = useCallback(async () => {
     setError(null);
+    // must happen inside the click: unlock audio output, start loading the voice
+    kv.current?.unlock();
+    if (engineRef.current === "kokoro") kv.current?.load(modeRef.current);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
       const ctx = new AudioContext();
@@ -271,6 +318,33 @@ export function useVoice(opts: { onUtterance: (text: string) => void; onBargeIn:
 
   useEffect(() => () => stop(), [stop]);
 
+  const setEngine = useCallback((e: Engine) => {
+    engineRef.current = e;
+    setEngineState(e);
+    if (e === "kokoro") {
+      kv.current?.unlock();
+      kv.current?.load(modeRef.current);
+    }
+  }, []);
+  const setKokoroMode = useCallback((m: KokoroMode) => {
+    modeRef.current = m;
+    setKokoroModeState(m);
+    kv.current?.unlock();
+    kv.current?.load(m);
+  }, []);
+  const setKokoroVoice = useCallback((v: KokoroVoiceId) => {
+    if (kv.current) kv.current.voice = v;
+    setKokoroVoiceState(v);
+  }, []);
+  /** Speak a short sample (voice picker preview). */
+  const preview = useCallback(() => {
+    kv.current?.unlock();
+    const text = "Hi, this is Switchboard. How can I help with your Kiln account today?";
+    if (useKokoro()) kv.current!.speak(text);
+    else if (window.speechSynthesis) window.speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+  }, []);
+  const getAgentWaveform = useCallback((out: Float32Array<ArrayBuffer>) => !!kv.current?.waveform(out), []);
+
   const getWaveform = useCallback((out: Float32Array<ArrayBuffer>) => {
     const a = audio.current;
     if (!a) return false;
@@ -292,7 +366,16 @@ export function useVoice(opts: { onUtterance: (text: string) => void; onBargeIn:
     setThinking,
     bargeIn,
     getWaveform,
+    getAgentWaveform,
     callerLevel,
     agentLevel,
+    engine,
+    setEngine,
+    kokoro,
+    kokoroVoice,
+    setKokoroVoice,
+    kokoroMode,
+    setKokoroMode,
+    preview,
   };
 }

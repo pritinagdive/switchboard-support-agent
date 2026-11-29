@@ -28,6 +28,20 @@ const nextConfig: NextConfig = {
   },
   serverExternalPackages: ["pg", "@huggingface/transformers", "onnxruntime-node"],
   turbopack: { root: __dirname },
+  // Cross-origin isolation unlocks SharedArrayBuffer, which lets the on-device voice
+  // model (Kokoro, ONNX WebAssembly) run multi-threaded instead of on one core.
+  // "credentialless" keeps cross-origin CORS fetches (model files) working.
+  async headers() {
+    return [
+      {
+        source: "/:path*",
+        headers: [
+          { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
+          { key: "Cross-Origin-Embedder-Policy", value: "credentialless" },
+        ],
+      },
+    ];
+  },
 };
 
 export default nextConfig;

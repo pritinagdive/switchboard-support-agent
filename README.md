@@ -16,7 +16,7 @@ Postgres + pgvector (Neon) · bge embeddings + cross-encoder rerank · SSE · We
 | Requirement | How Switchboard does it |
 |---|---|
 | **Chat with live step status** | `POST /api/chat` streams typed `AgentEvent`s over SSE. The UI folds them into a *signal path* (Route → Retrieve → Tools → Compose → Verify), tool-call rows ("patch cords") with retries and timings, then tokens, citations and a grounding verdict. |
-| **Real-time voice** | A Chat/Voice toggle switches to an oscilloscope deck. It shows the real mic waveform (Web Audio `AnalyserNode`), a synthetic agent-voice envelope, and live interim transcripts (Web Speech). Replies are spoken **sentence by sentence while tokens are still streaming**. |
+| **Real-time voice** | A Chat/Voice toggle switches to an oscilloscope deck showing the real mic waveform, the agent's real output waveform, and live interim transcripts (Web Speech). Replies are spoken by **Kokoro-82M, a neural TTS model running on-device** in a Web Worker. Speech is generated clause by clause while tokens are still streaming. Six voices are available, and the browser's built-in voice is the fallback. |
 | **Interruption handling** | Barge-in uses mic energy (an adaptive threshold that has to hold for about 260 ms). When it fires, the app cancels TTS and aborts the fetch. The server sees the abort, cancels the Claude stream, and saves the partial reply flagged `interrupted`, so the next turn knows it was cut off. Space bar or the Stop button do the same. |
 | **Observability drawer** | The "Instruments" drawer shows: a latency waterfall (LLM / retrieval / tool / guard spans, live while running), TTFT, tokens in/out/cached, estimated $ cost, the exact prompt sent (PINs masked), the adaptive-thinking summary, a retrieval table (dense/lexical/fused per chunk), and session p50/p95 latency. |
 | **RAG + grounding** | Hybrid retrieval over pgvector + Postgres full-text, with tier-aware filtering. A calibrated confidence score decides whether to answer, answer with a caveat, or escalate. After each answer, a **second check** (Haiku judge, or a lexical/numeric check offline) can flag the answer and open a ticket. |
@@ -239,11 +239,20 @@ The **fault-injection panel** (left rail) adds LLM timeouts, 429s, slow tools an
 ## Voice design
 
 - **Speech to text:** Web Speech API with `continuous` and `interimResults`. Endpointing waits 650 ms after a final result (1.1 s if interim text is still arriving).
-- **Text to speech:** `speechSynthesis`, given complete sentences as soon as they stream in. First audio starts after the first sentence, not after the whole reply.
-- **Barge-in:** a mic `AnalyserNode` with echo cancellation. It watches RMS against an adaptive noise floor, and the threshold is higher while the agent is speaking. Recognition results are ignored while the agent speaks, unless a barge-in fires, so the agent doesn't transcribe its own voice.
-- **Voice prompt:** a mid-conversation `system` message switches the agent to two or three spoken sentences, asking for one thing at a time. `[S#]` tags are removed before speech but kept in the transcript.
-
----
+- **Text to speech: Kokoro-82M, running on the caller's device** (`kokoro-js`, ONNX, Apache-2.0). It runs inside a Web Worker, so generation never blocks the UI, the waveform or barge-in. There are two engines:
+  - **GPU** (default where WebGPU exists): the fp32 model (~330 MB, downloaded once and cached by the browser). It takes **~0.9 s to generate ~4 s of speech** in the production build on this machine.
+  - **CPU** fallback: the int8 model (~90 MB) on multi-threaded WebAssembly, at ~3.7 s for the same sentence.
+  - If the GPU engine fails to load, it switches to CPU automatically. The browser's `speechSynthesis` covers the download period and any device where Kokoro can't run.
+- **Multi-threading needs cross-origin isolation.** The app sends `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: credentialless`. Without them, WebAssembly runs on a single core: 8.6 s per sentence instead of 3.7 s.
+- **Streaming chunks** (`lib/client/speechChunks.ts`):
+  - The first chunk of each reply is cut at its first clause (6 or more words), so audio starts sooner.
+  - After that, whole sentences go out as they complete.
+  - Very short sentences join the next one.
+  - Amounts and decimals are never split.
+- **Playback:** chunks are scheduled gaplessly on a Web Audio timeline, with a short breath between sentences. Output passes through an `AnalyserNode`, so the scope shows the agent's real waveform.
+- **Barge-in:** a mic `AnalyserNode` with echo cancellation watches RMS against an adaptive noise floor, using a higher threshold while the agent is speaking. When it fires, queued generations are cancelled (a stale epoch is dropped in the worker), playback stops instantly, and the in-flight turn is aborted on the server.
+- **Voice prompt:** a mid-conversation `system` message switches the agent to two or three spoken sentences, asking for one thing at a time. `[S#]` tags, en-dash ranges ("5–7" becomes "5 to 7") and "%" are normalised before speech.
+- **Build:** the worker is pre-bundled with esbuild (`npm run worker`, run automatically before `dev` and `build`) into `public/workers/kokoro.worker.js`. Next's production bundler would otherwise ship the worker's TypeScript source untranspiled.
 
 ## Claude usage
 
@@ -258,7 +267,7 @@ The **fault-injection panel** (left rail) adds LLM timeouts, 429s, slow tools an
 
 ## Key trade-offs
 
-1. **Browser-native voice instead of a speech-to-speech model.** It needs no key, has zero marginal cost and works on any Chromium or Safari browser. It also reuses *exactly* the same agent, tools and memory as chat, which is what makes cross-channel memory trivial. The cost: recognition quality and voices depend on the browser, Firefox has no recognition, and echo cancellation works best with headphones. The upgrade path is to swap `useVoice` for a streaming STT/TTS provider behind the same `onUtterance` / `speakToken` interface.
+1. **On-device neural TTS plus browser speech recognition, not a hosted speech-to-speech model.** No key, no per-minute cost, and the voice reuses *exactly* the same agent, tools and memory as chat, which makes cross-channel memory trivial. Kokoro sounds natural, but the cost is a one-time model download (90–330 MB) and slower speech on devices without WebGPU. Recognition still depends on the browser (Firefox has none), and echo cancellation works best with headphones. Hosted voices (ElevenLabs Flash, Cartesia Sonic) would be the next upgrade behind the same `speak()` interface.
 2. **SSE instead of WebSockets.** Each turn is one request and one stream. Aborting the request *is* the interruption signal, and it runs on serverless with no socket server. The cost: client-to-server messages during a turn need a new request, which is fine for this interaction model.
 3. **Small local models instead of API models by default.** bge-small and a MiniLM cross-encoder run in-process with no key and no per-call cost. The cost: 57 MB of weights in the function, a slower cold start, and lower quality than large hosted models. The small reranker misses some colloquial phrasing, for example "biggest plan" meaning Enterprise. Voyage `voyage-3.5` and `rerank-2.5` are one env var away. A hashed n-gram embedder stays in as the zero-dependency fallback.
 4. **The code is the policy engine, not the prompt.** Refund windows, caps and contract states live in `registry.ts`. The LLM decides *what* to do and *how to say it*, but it can't talk itself into a $6,000 refund.
@@ -295,7 +304,7 @@ lib/server/agent/             orchestrator (state machine), router, verify, fall
 lib/server/tools/             registry + policy engine, resilience (retry/breaker/chaos), mock CRM
 lib/server/rag/               chunker, embedders (bge / hash / Voyage), cross-encoder reranker, pgvector/memory stores, retrieval + confidence
 lib/server/memory/            session store (Postgres JSONB, memory fallback)
-lib/client/                   useAgent (SSE reducer), useVoice (STT, TTS, barge-in)
+lib/client/                   useAgent (SSE reducer), useVoice (STT, barge-in), Kokoro worker + playback, speech chunker
 components/                   Console, Ledger, VoiceDeck, Instruments, Rail
 knowledge/                    12 policy docs (Markdown + front-matter tier tags)
 lib/server/security/          PIN/card redaction, per-account lockout

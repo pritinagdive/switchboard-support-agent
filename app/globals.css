@@ -367,6 +367,16 @@ button { cursor: pointer; }
 .live-transcript { grid-column: 1 / -1; min-height: 44px; font-family: var(--serif); font-size: 24px; line-height: 1.2; color: var(--hw-ink); }
 .live-transcript .interim { color: var(--hw-soft); font-style: italic; }
 .live-transcript .placeholder { color: #5b574d; font-style: italic; }
+.voice-picker { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.voice-picker .label { color: var(--hw-soft); }
+.voice-picker .seg { display: inline-flex; border: 1px solid var(--hw-rule); border-radius: 3px; overflow: hidden; }
+.voice-picker .seg button { border: 0; background: var(--hw-2); color: var(--hw-soft); font-family: var(--mono); font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; padding: 6px 10px; }
+.voice-picker .seg button[aria-pressed="true"] { background: var(--hw-ink); color: var(--hw); }
+.voice-picker select { background: var(--hw-2); border: 1px solid var(--hw-rule); color: var(--hw-ink); font-family: var(--mono); font-size: 11px; padding: 5px 6px; border-radius: 3px; }
+.kstatus { position: relative; font-family: var(--mono); font-size: 10.5px; color: var(--hw-soft); padding: 3px 0; }
+.kstatus i { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--signal); transition: width .3s; }
+.kstatus[data-s="ready"] { color: var(--phosphor); }
+.kstatus[data-s="error"], .kstatus[data-s="unsupported"] { color: #ff8a6b; }
 .voice-note { grid-column: 1 / -1; font-family: var(--mono); font-size: 10.5px; color: var(--hw-soft); display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; border-top: 1px solid var(--hw-rule); padding-top: 10px; }
 
 /* ── instruments drawer ─────────────────────────────────────────────── */
