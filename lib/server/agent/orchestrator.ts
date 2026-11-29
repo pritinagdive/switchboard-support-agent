@@ -12,6 +12,7 @@ import { AGENT_SYSTEM, chatNote, voiceNote } from "./prompts";
 import { SIM_TODAY } from "../tools/mockData";
 import { isAffirmative, redactSecrets } from "../security/redact";
 import { NumberGate } from "./numberGate";
+import { checkCitations, citationVerdict, stripPhantomRefs, type CitationCheck } from "./citations";
 import { DEFAULT_CHAOS, type AgentEvent, type ChatRequest, type Engine, type StepId, type StepStatus, type TurnTrace } from "@/lib/shared/types";
 
 type BetaParam = Anthropic.Beta.Messages.BetaMessageParam;
@@ -81,11 +82,23 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
       ...ctx.retrievals.flatMap((r) => r.results.map((x) => x.chunk.body)),
       ...toolOutputs,
     ].join("\n");
-  const gate = new NumberGate(evidenceText, rawSay, (figures) => {
-    const span = tracer.start("numeric.gate", "guard", { withheld: figures.join(", ") });
-    tracer.end(span, "error", { action: "sentence withheld" });
-    emit({ type: "withheld", figures });
-  });
+  // citations to sources the agent was never given are removed before they're shown
+  const phantoms: CitationCheck[] = [];
+  const dropPhantoms = (chunk: string) =>
+    stripPhantomRefs(chunk, new Set(ctx.citations.map((c) => c.ref)), (ref) =>
+      phantoms.push({ ref, sentence: chunk.trim().slice(0, 200), status: "phantom", score: 0, reason: "cited a source that was never retrieved; tag removed" }),
+    );
+  const gate = new NumberGate(
+    evidenceText,
+    rawSay,
+    (figures) => {
+      const span = tracer.start("numeric.gate", "guard", { withheld: figures.join(", ") });
+      tracer.end(span, "error", { action: "sentence withheld" });
+      emit({ type: "withheld", figures });
+    },
+    dropPhantoms,
+  );
+  let citationChecks: CitationCheck[] = [];
   const say = (t: string) => gate.push(t);
   // fallback text is "typed" so chat and TTS behave the same as with a live model
   const sayTyped = async (t: string) => {
@@ -251,6 +264,7 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
       citations: cited.length ? cited : undefined,
       escalation: ctx.escalations[ctx.escalations.length - 1],
       grounding: lastGrounding ?? undefined,
+      citationChecks: citationChecks.length ? citationChecks.map(({ ref, status, score, suggested, reason }) => ({ ref, status, score, suggested, reason })) : undefined,
     });
     session.totals.turns += 1;
     for (const k of ["latencyMs", "inputTokens", "outputTokens", "cacheReadTokens", "llmCalls", "toolCalls"] as const) session.totals[k] += metrics[k];
@@ -377,6 +391,30 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
       if (r.ok) say(`\n\n${voice ? "" : "_"}I've asked a specialist to confirm the exact figure (ticket ${r.value.ticketId}).${voice ? "" : "_"}`);
     }
     const gated = gate.withheld.length > 0;
+
+    // ── citation checks: does each cited passage actually back its sentence? ──
+    if (/\[S\d+\]/.test(out.text) || phantoms.length) {
+      const span = tracer.start("citations.verify", "guard");
+      const sources = ctx.retrievals.flatMap((r) => r.results.map((x) => ({ ref: x.ref, text: x.chunk.body })));
+      try {
+        citationChecks = [...phantoms, ...(await checkCitations(out.text, sources, toolOutputs.join("\n")))];
+      } catch (e) {
+        citationChecks = [...phantoms];
+        console.error("[citations] check failed", (e as Error).message);
+      }
+      const count = (st: string) => citationChecks.filter((c) => c.status === st).length;
+      tracer.end(span, count("unsupported") ? "error" : "ok", {
+        checked: citationChecks.length,
+        supported: count("supported"),
+        weak: count("weak"),
+        misattributed: count("misattributed"),
+        unsupported: count("unsupported"),
+        phantom: count("phantom"),
+      });
+      emit({ type: "citation_check", checks: citationChecks.map(({ ref, status, score, suggested, reason }) => ({ ref, status, score, suggested, reason })) });
+    }
+    const citeV = citationVerdict(citationChecks);
+    const citeProblem = citationChecks.find((c) => c.status === "unsupported") ?? citationChecks.find((c) => c.status !== "supported" && c.status !== "weak");
     const conf = ctx.retrievals.length ? Math.max(...ctx.retrievals.map((r) => r.confidence)) : null;
     const best = ctx.retrievals.reduce<(typeof ctx.retrievals)[number] | null>((a, r) => (!a || r.confidence > a.confidence ? r : a), null);
     const band = best ? best.band : "n/a";
@@ -384,9 +422,9 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
     const checkable = out.text.length > 40 && !escalated && route.intent !== "smalltalk" && route.intent !== "out_of_scope" && route.intent !== "human_handoff" && (ctx.citations.length > 0 || toolOutputs.length > 0);
     if (!checkable) {
       setStep("verify", "skipped", escalated ? "escalated" : undefined);
-      const v = gated ? "partial" : "skipped";
+      const v = citeV === "unsupported" ? "unsupported" : gated || citeV === "partial" ? "partial" : citeV === "supported" ? "supported" : "skipped";
       lastGrounding = { confidence: conf ?? 0, band, verdict: v };
-      emit({ type: "grounding", confidence: conf ?? 0, band: band as "high", verdict: v, reason: gated ? `figure withheld: ${gate.withheld.join(", ")}` : escalated ? "handed to a human" : "nothing to verify" });
+      emit({ type: "grounding", confidence: conf ?? 0, band: band as "high", verdict: v, reason: gated ? `figure withheld: ${gate.withheld.join(", ")}` : citeProblem ? `${citeProblem.ref}: ${citeProblem.reason}` : escalated ? "handed to a human" : "nothing to verify" });
       return;
     }
     setStep("verify", "active");
@@ -416,10 +454,14 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
     // Escalation policy: an unsupported answer, or a policy answer built on
     // low-confidence retrieval, is handed to a human automatically.
     const lowPolicy = band === "low" && route.intent === "policy_question" && toolOutputs.every((t) => t.startsWith("search_policies"));
+    // citations: an unsupported cited claim fails the answer; a re-attributed one is partial
+    if (citeV === "unsupported") verdict = { verdict: "unsupported", unsupported_claims: [...verdict.unsupported_claims, ...citationChecks.filter((c) => c.status === "unsupported").map((c) => `[${c.ref}] ${c.sentence.slice(0, 100)}`)] };
+    else if (citeV === "partial" && verdict.verdict === "supported" && citeProblem)
+      verdict = { verdict: "partial", unsupported_claims: [`[${citeProblem.ref}] ${citeProblem.reason}`] };
     if (verdict.verdict === "unsupported" || lowPolicy) {
       const r = await execTool("escalate_to_human", {
         queue: "general",
-        reason: verdict.verdict === "unsupported" ? "Answer failed grounding verification" : "Low retrieval confidence",
+        reason: verdict.verdict === "unsupported" ? (citeV === "unsupported" ? "A cited claim isn't supported by its source" : "Answer failed grounding verification") : "Low retrieval confidence",
         summary: `Q: ${message.slice(0, 160)} | unsupported: ${verdict.unsupported_claims.slice(0, 2).join(" / ").slice(0, 200)}`,
       });
       if (r.ok) say(`\n\n${voice ? "" : "_"}I've also flagged this answer for a specialist to double-check (ticket ${r.value.ticketId}).${voice ? "" : "_"}`);

@@ -2,7 +2,22 @@
 
 import { Fragment, type ReactNode } from "react";
 import type { Turn, ToolCall } from "@/lib/client/useAgent";
-import type { Citation, StepId } from "@/lib/shared/types";
+import type { Citation, CitationCheckLite, StepId } from "@/lib/shared/types";
+
+const SEVERITY: Record<CitationCheckLite["status"], number> = { supported: 0, weak: 1, misattributed: 2, phantom: 3, unsupported: 4 };
+/** worst check per ref (a ref cited twice takes its weakest result) */
+export function checksByRef(checks: CitationCheckLite[]) {
+  const m = new Map<string, CitationCheckLite>();
+  for (const c of checks) if (!m.has(c.ref) || SEVERITY[c.status] > SEVERITY[m.get(c.ref)!.status]) m.set(c.ref, c);
+  return m;
+}
+const CITE_LABEL: Record<CitationCheckLite["status"], string> = {
+  supported: "verified against this source",
+  weak: "source only partly supports this",
+  misattributed: "re-attributed",
+  unsupported: "this source doesn't support the claim",
+  phantom: "removed: source was never retrieved",
+};
 
 const STEPS: { id: StepId; label: string }[] = [
   { id: "route", label: "Route" },
@@ -71,7 +86,7 @@ function AgentEntry({ turn: t, thresholds }: { turn: Turn; thresholds: { answer:
           ))}
         {t.tools.length > 0 && <Cords tools={t.tools} />}
         <div className="body">
-          {t.agentText ? <RichText text={t.agentText} citations={t.citations} /> : !t.live && !t.error && <span className="label">no reply</span>}
+          {t.agentText ? <RichText text={t.agentText} citations={t.citations} checks={t.citationChecks} /> : !t.live && !t.error && <span className="label">no reply</span>}
           {t.live && <span className="caret" aria-hidden />}
         </div>
         {t.error && <p className="errorline">{t.error}</p>}
@@ -172,6 +187,7 @@ function Verdict({ turn: t, thresholds }: { turn: Turn; thresholds: { answer: nu
         </div>
       )}
       {verdictBadge}
+      {t.citationChecks.length > 0 && <CitationSummary checks={t.citationChecks} />}
       {t.withheld.length > 0 && (
         <span className="badge warn" title="These figures were not found in the tool results or policy text, so they were never shown or spoken.">
           ⚠ {t.withheld.length} unverified figure{t.withheld.length > 1 ? "s" : ""} withheld
@@ -180,7 +196,7 @@ function Verdict({ turn: t, thresholds }: { turn: Turn; thresholds: { answer: nu
       {t.citations.length > 0 && (
         <div className="sources">
           {t.citations.map((c) => (
-            <span key={c.ref} className="source" tabIndex={0}>
+            <span key={c.ref} className="source" tabIndex={0} data-check={checksByRef(t.citationChecks).get(c.ref)?.status}>
               <b>{c.ref}</b>
               {c.title} › {c.section.replace(/ \(\d\/\d\)$/, "")}
               {c.tier !== "all" && <em style={{ fontStyle: "normal", color: "var(--signal)" }}> · {c.tier}</em>}
@@ -197,7 +213,25 @@ function Verdict({ turn: t, thresholds }: { turn: Turn; thresholds: { answer: nu
 }
 
 /** Tiny, safe markdown: paragraphs, bullets, **bold**, _italic_, `code`, [S#] citations. */
-export function RichText({ text, citations }: { text: string; citations: Citation[] }) {
+function CitationSummary({ checks }: { checks: CitationCheckLite[] }) {
+  const n = (s: CitationCheckLite["status"]) => checks.filter((c) => c.status === s).length;
+  const ok = n("supported") + n("weak");
+  if (n("unsupported")) return <span className="badge bad">✕ {n("unsupported")} citation{n("unsupported") > 1 ? "s" : ""} unsupported</span>;
+  if (n("misattributed") || n("phantom"))
+    return (
+      <span className="badge warn" title="Citations pointing at the wrong source were re-attributed; citations to sources never retrieved were removed.">
+        ◐ citations corrected · {n("misattributed")} re-attributed{n("phantom") ? ` · ${n("phantom")} removed` : ""}
+      </span>
+    );
+  return (
+    <span className="badge ok" title="Each cited sentence was checked against the passage it cites.">
+      ✓ {ok}/{checks.length} citations checked
+    </span>
+  );
+}
+
+export function RichText({ text, citations, checks = [] }: { text: string; citations: Citation[]; checks?: CitationCheckLite[] }) {
+  const byRef = checksByRef(checks);
   const blocks = text.trim().split(/\n{2,}/);
   return (
     <>
@@ -207,7 +241,7 @@ export function RichText({ text, citations }: { text: string; citations: Citatio
           return (
             <ul key={i}>
               {lines.map((l, j) => (
-                <li key={j}>{inline(l.replace(/^\s*[-*•]\s+/, ""), citations)}</li>
+                <li key={j}>{inline(l.replace(/^\s*[-*•]\s+/, ""), citations, byRef)}</li>
               ))}
             </ul>
           );
@@ -216,7 +250,7 @@ export function RichText({ text, citations }: { text: string; citations: Citatio
             {lines.map((l, j) => (
               <Fragment key={j}>
                 {j > 0 && <br />}
-                {inline(l, citations)}
+                {inline(l, citations, byRef)}
               </Fragment>
             ))}
           </p>
@@ -226,9 +260,10 @@ export function RichText({ text, citations }: { text: string; citations: Citatio
   );
 }
 
-function inline(s: string, citations: Citation[]): ReactNode[] {
+function inline(s: string, citations: Citation[], checks: Map<string, CitationCheckLite> = new Map()): ReactNode[] {
   const out: ReactNode[] = [];
-  const re = /(\*\*[^*]+\*\*|`[^`]+`|_[^_]+_|\[S\d+\](?:\[S\d+\])*)/g;
+  // _italic_ only at word boundaries, so identifiers like past_due stay intact
+  const re = /(\*\*[^*]+\*\*|`[^`]+`|(?<![A-Za-z0-9])_[^_\n]+_(?![A-Za-z0-9])|\[S\d+\](?:\[S\d+\])*)/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let k = 0;
@@ -240,10 +275,19 @@ function inline(s: string, citations: Citation[]): ReactNode[] {
     else if (tok.startsWith("_")) out.push(<em key={k++}>{tok.slice(1, -1)}</em>);
     else
       for (const ref of tok.match(/S\d+/g) ?? []) {
-        const c = citations.find((x) => x.ref === ref);
+        const chk = checks.get(ref);
+        const shown = chk?.status === "misattributed" && chk.suggested ? chk.suggested : ref;
+        const c = citations.find((x) => x.ref === shown);
+        const note = chk ? `\n\n${chk.status === "misattributed" ? `Re-attributed from ${ref}: ${chk.reason}` : CITE_LABEL[chk.status]} (support ${chk.score.toFixed(2)})` : "";
         out.push(
-          <sup key={k++} className="cite" title={c ? `${c.title} › ${c.section}\n\n${c.snippet}` : ref}>
-            {ref}
+          <sup key={k++} className="cite" data-check={chk?.status} title={(c ? `${c.title} › ${c.section}\n\n${c.snippet}` : ref) + note}>
+            {chk?.status === "misattributed" ? (
+              <>
+                <s>{ref}</s>→{shown}
+              </>
+            ) : (
+              ref
+            )}
           </sup>,
         );
       }

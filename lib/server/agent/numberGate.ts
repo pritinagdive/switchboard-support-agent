@@ -59,6 +59,8 @@ export class NumberGate {
     private evidence: () => string,
     private emit: (text: string) => void,
     private onWithheld?: (figures: string[], sentence: string) => void,
+    /** applied to each released chunk before it's emitted (e.g. strip phantom citations) */
+    private transform: (chunk: string) => string = (c) => c,
   ) {}
 
   push(text: string) {
@@ -72,10 +74,12 @@ export class NumberGate {
     // Stream the incomplete tail word by word while it has no figures. The word in
     // progress is always held, so "$" or "1,7…" never leak before the check.
     if (this.buf && !/\d/.test(this.buf)) {
-      const cut = this.buf.search(/\s\S*$/);
+      // keep the whitespace in front of the word in progress too, so a tag that
+      // gets removed on release ("months [S9].") doesn't leave a stray space behind
+      const cut = this.buf.search(/\s+\S*$/);
       if (cut > 0) {
-        this.emit(this.buf.slice(0, cut + 1));
-        this.buf = this.buf.slice(cut + 1);
+        this.emit(this.buf.slice(0, cut));
+        this.buf = this.buf.slice(cut);
         this.prefixEmitted = true;
       }
     }
@@ -94,6 +98,7 @@ export class NumberGate {
   }
 
   private release(chunk: string) {
+    chunk = this.transform(chunk);
     const r = checkSentence(chunk, this.evidence());
     if (r.ok) this.emit(chunk);
     else {

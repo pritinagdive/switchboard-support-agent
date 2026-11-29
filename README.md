@@ -132,6 +132,33 @@ The gate checks that each number is *present* in the evidence, not that it's use
 
 Tested on 19 fallback-engine turns covering all demo flows and 10 policy questions: **0 legitimate figures withheld**. Unit tests cover invented amounts, percentages and dates, figures split across tokens, rounding, and evidence that arrives late. I haven't measured the false-withhold rate with Claude live yet.
 
+### Citation checks: every `[S#]` is checked against the passage it cites
+
+A citation is a promise that *this sentence is backed by that passage*. Models break that promise in three ways, and the checker (`lib/server/agent/citations.ts`) handles each one:
+
+| Problem | When | What happens |
+|---|---|---|
+| **Phantom**: cites a source that was never retrieved this turn | while streaming | The tag is removed before it's shown, and the removal is recorded |
+| **Misattributed**: cites the wrong one of the retrieved sources | after the answer | It's re-attributed to the source that does back the claim. The chip shows `S1→S3` and the answer is marked *partial* |
+| **Unsupported**: no retrieved source backs the claim, or a figure isn't in the cited passage | after the answer | The chip is struck through, the answer is marked *unsupported*, and a specialist ticket is opened |
+
+The **support score** is `0.7 × cross-encoder(claim, passage) + 0.3 × lexical overlap`. The cross-encoder is the same reranker used for retrieval, and the claim is the sentence with its tags and markdown removed. A figure that's missing from both the cited passage and the tool output caps the score below the weak line. A claim that cites two sources counts as backed if either one backs it; the other citation is then only marked *weak*. Results appear on the citation chips, as a "✓ n/n citations checked" badge, and as a `citations.verify` span in Instruments. They're also saved with the session history.
+
+**Calibration (`npm run eval:citations`).** The test set has 35 hand-written *paraphrased* claims, written the way an agent phrases things rather than copied from the corpus. Each one is paired with its true source and a plausible wrong source, and there are 6 claims that *contradict* the passage they cite. The threshold is chosen on half the documents and reported on the other half:
+
+```
+test AUC: right vs wrong source 0.972 · right vs contradiction 0.958
+threshold chosen on tune docs: 0.80
+test @0.80: correctly cited claims accepted 94% · wrong citations accepted 9% · contradictions accepted 0/4
+```
+
+**What the checker doesn't do:**
+- The cross-encoder measures *relevance*, not logical entailment. A contradiction with no numbers in it, on the right topic, can still pass. The figure check and the Haiku judge are the backstops.
+- The eval set is small: 76 pairs.
+- Sentences without citations aren't checked here. The judge and the figure gate cover them.
+
+The checker has already found a real defect. The offline engine used to cite whichever policy came back first for account actions; Maya's refund cited "Approval limits". It now cites the section the policy engine actually applied ("Pro annual refunds"). Across 19 test turns, all 24 citations verify.
+
 ### Second check after the answer
 
 When a turn finishes, the turn's **evidence** is the retrieved chunks, the tool outputs and the verified account facts. A Haiku 5.5 judge with structured output checks the answer against that evidence and returns `supported | partial | unsupported`. In fallback mode, a lexical/numeric check takes its place: every number in a claim must appear in the evidence, and claim sentences must overlap the evidence by at least 45%. If the verdict is **unsupported**, the agent opens a ticket automatically and tells the caller. The UI shows the verdict and the confidence meter, with tick marks at both thresholds.
@@ -252,7 +279,8 @@ npm run dev                   # http://localhost:3000
 - Adding **`DATABASE_URL`** (Postgres with pgvector, e.g. Neon) creates the schema and builds the index automatically on the first request. `npm run ingest` does it ahead of time.
 - Adding **`ANTHROPIC_API_KEY`** turns on the Claude agent, router and judge.
 - `npm run eval` runs the retrieval and escalation eval (development set). `npm run eval:holdout` runs the held-out set.
-- `npm test` runs the regression tests (figure gate, confirmation, idempotency, lockout, redaction). They need no network or database.
+- `npm test` runs the regression tests (citations, figure gate, retrieval, confirmation, idempotency, lockout, redaction). They need no network or database once the models are fetched.
+- `npm run eval:citations` calibrates and evaluates the citation checker.
 
 ### Deploying (Vercel)
 
@@ -272,5 +300,5 @@ components/                   Console, Ledger, VoiceDeck, Instruments, Rail
 knowledge/                    12 policy docs (Markdown + front-matter tier tags)
 lib/server/security/          PIN/card redaction, per-account lockout
 scripts/                      ingest, model fetch, eval (dev + held-out sets)
-tests/                        safety, figure-gate and retrieval regression tests
+tests/                        safety, figure-gate, retrieval and citation regression tests
 ```

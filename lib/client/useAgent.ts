@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useReducer, useRef } from "react";
 import type {
   AgentEvent,
+  CitationCheckLite,
   Channel,
   ChaosSettings,
   Citation,
@@ -41,6 +42,7 @@ export interface Turn {
   escalations: { ticketId: string; queue: string; reason: string }[];
   /** figures that failed the numeric grounding gate and were never shown/spoken */
   withheld: string[];
+  citationChecks: CitationCheckLite[];
   degraded: { cause: string; message: string }[];
   error?: string;
   metrics?: TurnMetrics;
@@ -122,6 +124,8 @@ function reducer(s: State, a: Action): State {
             return t.degraded.some((d) => d.cause === e.cause) ? t : { ...t, degraded: [...t.degraded, { cause: e.cause, message: e.message }], engine: e.cause === "tool_outage" ? t.engine : "fallback" };
           case "error":
             return { ...t, error: e.message };
+          case "citation_check":
+            return { ...t, citationChecks: e.checks };
           case "withheld":
             return { ...t, withheld: [...t.withheld, ...e.figures] };
           case "trace":
@@ -167,6 +171,7 @@ export function useAgent(opts: { onToken?: (t: string) => void; onTurnEnd?: (t: 
             t.citations = h.citations ?? [];
             if (h.escalation) t.escalations = [h.escalation];
             if (h.grounding) t.grounding = h.grounding;
+            if (h.citationChecks) t.citationChecks = h.citationChecks;
           }
         }
         dispatch({ t: "restore", turns, customer: d.customer });
@@ -254,6 +259,7 @@ function blankTurn(userText: string, channel: Channel, ts: number, id?: string, 
     citations: [],
     escalations: [],
     withheld: [],
+    citationChecks: [],
     degraded: [],
     live: !restored,
     restored,

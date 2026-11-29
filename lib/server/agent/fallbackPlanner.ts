@@ -147,12 +147,15 @@ export async function runFallbackPlanner(io: PlannerIO) {
     const r = await callTool("execute_action", { action: act.action, params: act.params, customer_confirmed: false });
     session.openRequest = undefined;
     if (!r.ok) return say(`You're verified, ${name}, but the action service is unavailable right now. I've noted your request — want me to escalate it?`);
-    const cite = pol.ok && pol.value.sources?.[0] ? ` [${pol.value.sources[0].ref}]` : "";
+    void pol;
     if (r.value.status === "awaiting_confirmation") {
       const pv = r.value.preview;
-      return say(`Thanks ${name}, you're verified. Under our policy${cite} I can ${pv.if_confirmed_i_will}${voice ? " Shall I go ahead?" : "\n\n**Shall I go ahead?** Reply yes to confirm."}`);
+      // cite the policy sentence that governs the action; the account-specific
+      // proposal comes from tool output (checked by the figure gate), not a source
+      const line = await policyLine(io, pv.policy, act.query);
+      return say(`Thanks ${name}, you're verified. ${line}${line ? (voice ? " " : "\n\n") : ""}For your account, I can ${pv.if_confirmed_i_will}${voice ? " Shall I go ahead?" : "\n\n**Shall I go ahead?** Reply yes to confirm."}`);
     }
-    return handleBlocked(io, r.value, act.action, cite);
+    return handleBlocked(io, r.value, act.action, await policyLine(io, r.value.policy, act.query));
   }
 
   // ── policy question ──
@@ -173,13 +176,41 @@ export async function runFallbackPlanner(io: PlannerIO) {
   return say(`${answer}${caveat}`);
 }
 
-async function handleBlocked(io: PlannerIO, v: any, action: string, cite = "") {
+async function handleBlocked(io: PlannerIO, v: any, action: string, policy = "") {
+  const tail = policy ? ` ${policy}` : "";
   if (v.status === "needs_escalation") {
     const queue = /refund/.test(action) ? "billing-tier2" : io.session.facts.subscription?.tier === "enterprise" ? "enterprise-csm" : "general";
     const e = await io.callTool("escalate_to_human", { queue, reason: v.message, summary: `${action} requested. ${v.message}` });
-    return io.say(`${v.message}${cite} ${e.ok ? `I've escalated it to ${queue} (ticket ${e.value.ticketId}, reply within ${e.value.eta}).` : ""}`);
+    return io.say(`${v.message}${tail} ${e.ok ? `I've escalated it to ${queue} (ticket ${e.value.ticketId}, reply within ${e.value.eta}).` : ""}`);
   }
-  return io.say(`I'm not able to do that: ${v.message}${cite} Is there anything else I can help with?`);
+  return io.say(`I'm not able to do that: ${v.message}${tail} Is there anything else I can help with?`);
+}
+
+/**
+ * The cited policy sentence for an action: the chunk named by the policy engine's
+ * `policy` field ("refund-policy › Pro annual refunds"), retrieved if not already
+ * in this turn's sources, and the sentence in it that best matches the request.
+ */
+async function policyLine(io: PlannerIO, policy: string | undefined, query: string): Promise<string> {
+  if (!policy || policy === "—") return "";
+  const [doc, section = ""] = policy.split(" › ");
+  const want = new Set(terms(section));
+  const pick = () => {
+    const cands = io.ctx.retrievals.flatMap((r) => r.results).filter((x) => x.chunk.docId === doc);
+    let best: (typeof cands)[number] | undefined;
+    let bestScore = -1;
+    for (const c of cands) {
+      const sc = terms(c.chunk.section).filter((t) => want.has(t)).length;
+      if (sc > bestScore) (best = c), (bestScore = sc);
+    }
+    return best;
+  };
+  let hit = pick();
+  if (!hit) {
+    await io.callTool("search_policies", { query: `${doc.replace(/-/g, " ")} ${section}` });
+    hit = pick();
+  }
+  return hit ? extractiveAnswer(`${query} ${section}`, [{ ref: hit.ref, text: hit.chunk.body }], 1) : "";
 }
 
 function findInHistory(s: SessionState, re: RegExp) {

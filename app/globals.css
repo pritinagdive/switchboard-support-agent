@@ -236,6 +236,13 @@ button { cursor: pointer; }
   font-family: var(--mono); font-size: 10px; font-weight: 600; vertical-align: super; line-height: 0;
   color: var(--cobalt); padding: 0 2px; margin-left: 1px; cursor: help; border-bottom: 1px dotted currentColor;
 }
+.cite[data-check="weak"], .cite[data-check="misattributed"] { color: var(--amber); }
+.cite[data-check="unsupported"] { color: var(--alarm); text-decoration: line-through; }
+.cite s { opacity: .6; }
+.source[data-check="supported"] b::after { content: " ✓"; color: var(--go); }
+.source[data-check="weak"] b::after, .source[data-check="misattributed"] b::after { content: " ◐"; color: var(--amber); }
+.source[data-check="unsupported"] { border-color: var(--alarm); }
+.source[data-check="unsupported"] b::after { content: " ✕"; color: var(--alarm); }
 .caret { display: inline-block; width: 8px; height: 1.05em; background: var(--signal); vertical-align: -2px; margin-left: 2px; animation: blink .9s steps(2) infinite; }
 .interrupted-tag { font-family: var(--mono); font-size: 10px; letter-spacing: .1em; text-transform: uppercase; color: var(--alarm); margin-left: 6px; }
 

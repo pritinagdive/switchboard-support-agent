@@ -7,6 +7,14 @@ export type StepId = "route" | "retrieve" | "tools" | "compose" | "verify";
 export type StepStatus = "pending" | "active" | "done" | "skipped" | "error";
 export type Engine = "claude" | "fallback";
 
+export interface CitationCheckLite {
+  ref: string;
+  status: "supported" | "weak" | "misattributed" | "unsupported" | "phantom";
+  score: number;
+  suggested?: string;
+  reason?: string;
+}
+
 export interface CustomerCard {
   id: string;
   name: string;
@@ -101,6 +109,8 @@ export type AgentEvent =
       reason?: string;
     }
   | { type: "escalation"; ticketId: string; queue: string; reason: string }
+  /** per-citation support check (after the answer); phantom refs were stripped while streaming */
+  | { type: "citation_check"; checks: CitationCheckLite[] }
   /** a sentence containing figures not found in the evidence was held back */
   | { type: "withheld"; figures: string[] }
   | { type: "customer"; customer: CustomerCard }
@@ -145,4 +155,5 @@ export interface HistoryItem {
   citations?: Citation[];
   escalation?: { ticketId: string; queue: string; reason: string };
   grounding?: { confidence: number; band: string; verdict: string };
+  citationChecks?: CitationCheckLite[];
 }

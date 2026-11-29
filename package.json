@@ -14,7 +14,8 @@
     "eval:holdout": "tsx --env-file-if-exists=.env.local scripts/eval.mts --holdout",
     "models": "tsx scripts/fetch-models.mts",
     "prebuild": "tsx scripts/fetch-models.mts",
-    "predev": "tsx scripts/fetch-models.mts"
+    "predev": "tsx scripts/fetch-models.mts",
+    "eval:citations": "tsx scripts/citation-eval.mts"
   },
   "engines": {
     "node": ">=22"
