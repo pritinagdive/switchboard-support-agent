@@ -129,6 +129,8 @@ export interface ChaosSettings {
   rateLimit: boolean;
   toolFailureRate: number; // 0..1
   slowTools: boolean;
+  /** demo fault: the agent "invents" a credit with a fake citation; guardrails must catch it */
+  hallucinate?: boolean;
 }
 
 export const DEFAULT_CHAOS: ChaosSettings = {
@@ -136,6 +138,7 @@ export const DEFAULT_CHAOS: ChaosSettings = {
   rateLimit: false,
   toolFailureRate: 0,
   slowTools: false,
+  hallucinate: false,
 };
 
 export interface ChatRequest {

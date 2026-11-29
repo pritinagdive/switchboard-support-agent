@@ -97,6 +97,13 @@ export function Rail(props: {
           </label>
           <label className="fault">
             <span>
+              Inject hallucination
+              <small>agent invents a $250 credit + fake citation → guardrails catch it</small>
+            </span>
+            <input type="checkbox" className="toggle" checked={!!props.chaos.hallucinate} disabled={!props.chaosEnabled} onChange={(e) => set({ hallucinate: e.target.checked })} />
+          </label>
+          <label className="fault">
+            <span>
               Slow tools
               <small>+0.9–1.8s per call</small>
             </span>

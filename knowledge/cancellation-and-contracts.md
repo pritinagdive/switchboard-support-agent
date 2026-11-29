@@ -18,4 +18,4 @@ Cancelling a Pro annual plan turns off auto-renewal: the plan stays active until
 Enterprise contracts renew automatically unless written notice of non-renewal is given at least 60 days before the term end date. Once notice is given the contract status becomes in_notice. Enterprise contracts cannot be cancelled early through support; early termination is negotiated by the CSM and can carry a fee for the remaining committed term.
 
 ## Expired contracts
-An expired Enterprise workspace is read-only for 30 days, then scheduled for deletion. Support cannot change plans, apply credits or issue refunds on an expired contract; these requests are escalated to the enterprise-csm queue for renewal.
+An expired Enterprise workspace is read-only for 30 days, then scheduled for deletion. Support cannot change plans, apply credits or issue refunds on an expired contract; those requests go to the customer's account team, who handle renewal.

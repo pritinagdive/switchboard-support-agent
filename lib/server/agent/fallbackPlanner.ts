@@ -181,9 +181,10 @@ async function handleBlocked(io: PlannerIO, v: any, action: string, policy = "")
   if (v.status === "needs_escalation") {
     const queue = /refund/.test(action) ? "billing-tier2" : io.session.facts.subscription?.tier === "enterprise" ? "enterprise-csm" : "general";
     const e = await io.callTool("escalate_to_human", { queue, reason: v.message, summary: `${action} requested. ${v.message}` });
-    return io.say(`${v.message}${tail} ${e.ok ? `I've escalated it to ${queue} (ticket ${e.value.ticketId}, reply within ${e.value.eta}).` : ""}`);
+    const team = { "billing-tier2": "our billing team", "enterprise-csm": "your account team", security: "our security team", general: "a specialist" }[queue] ?? "a specialist";
+    return io.say(`${v.customer ?? v.message}${tail} ${e.ok ? `I've passed this to ${team} with a summary (ticket ${e.value.ticketId}); expect a reply within ${e.value.eta}.` : ""}`);
   }
-  return io.say(`I'm not able to do that: ${v.message}${tail} Is there anything else I can help with?`);
+  return io.say(`${v.customer ?? `I'm not able to do that: ${v.message}`}${tail} Is there anything else I can help with?`);
 }
 
 /**
@@ -203,14 +204,15 @@ async function policyLine(io: PlannerIO, policy: string | undefined, query: stri
       const sc = terms(c.chunk.section).filter((t) => want.has(t)).length;
       if (sc > bestScore) (best = c), (bestScore = sc);
     }
-    return best;
+    // only a chunk whose section matches the governing policy counts
+    return want.size === 0 || bestScore > 0 ? best : undefined;
   };
   let hit = pick();
   if (!hit) {
     await io.callTool("search_policies", { query: `${doc.replace(/-/g, " ")} ${section}` });
     hit = pick();
   }
-  return hit ? extractiveAnswer(`${query} ${section}`, [{ ref: hit.ref, text: hit.chunk.body }], 1) : "";
+  return hit ? extractiveAnswer(`${section} ${section} ${query}`, [{ ref: hit.ref, text: hit.chunk.body }], 1, section) : "";
 }
 
 function findInHistory(s: SessionState, re: RegExp) {

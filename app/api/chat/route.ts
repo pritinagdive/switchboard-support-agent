@@ -11,7 +11,7 @@ const Body = z.object({
   message: z.string().trim().min(1).max(2000),
   channel: z.enum(["chat", "voice"]),
   chaos: z
-    .object({ llmTimeout: z.boolean(), rateLimit: z.boolean(), toolFailureRate: z.number().min(0).max(1), slowTools: z.boolean() })
+    .object({ llmTimeout: z.boolean(), rateLimit: z.boolean(), toolFailureRate: z.number().min(0).max(1), slowTools: z.boolean(), hallucinate: z.boolean() })
     .partial()
     .optional(),
 });

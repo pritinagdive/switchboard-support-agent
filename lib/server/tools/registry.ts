@@ -83,6 +83,8 @@ type ActionResult = {
   status: "completed" | "denied" | "needs_escalation";
   /** future-tense description used for the confirmation prompt */
   proposal?: string;
+  /** what to tell the caller (message is internal context for the model/trace) */
+  customer?: string;
   confirmation?: string;
   message: string;
   policy: string;
@@ -99,22 +101,22 @@ function runAction(ctx: ToolContext, action: string, params: Record<string, unkn
   };
 
   if (con.status === "expired" && action !== "schedule_callback")
-    return { status: "needs_escalation", message: "Contract is expired; support cannot change it. Escalate to enterprise-csm for renewal.", policy: "cancellation-and-contracts › Expired contracts" };
+    return { status: "needs_escalation", message: "Contract is expired; support cannot change it. Escalate to enterprise-csm for renewal.", customer: `Your contract ended on ${con.termEnd}, so your workspace is read-only and I can't make changes to it from here. Renewals go through your account manager${con.csm ? `, ${con.csm}` : ""}.`, policy: "cancellation-and-contracts › Expired contracts" };
 
   switch (action) {
     case "issue_refund": {
       if (sub.tier === "enterprise")
-        return { status: "denied", message: "Enterprise invoices are not refunded through support; SLA credits or the CSM handle disputes.", policy: "refund-policy › Enterprise refunds" };
+        return { status: "denied", message: "Enterprise invoices are not refunded through support; SLA credits or the CSM handle disputes.", customer: "Enterprise invoices aren't refunded through support; billing questions on your contract are handled with service credits or by your account manager.", policy: "refund-policy › Enterprise refunds" };
       if (sub.billing !== "annual")
-        return { status: "denied", message: `${sub.tier} ${sub.billing} plans are not refunded for partial periods; only billing errors are refundable, and none is on file.`, policy: "refund-policy › Starter / Pro monthly refunds" };
+        return { status: "denied", message: `${sub.tier} ${sub.billing} plans are not refunded for partial periods; only billing errors are refundable, and none is on file.`, customer: `Monthly ${sub.tier === "pro" ? "Pro" : "Starter"} plans aren't refunded for partial months, and I don't see a billing error or duplicate charge on your account.`, policy: "refund-policy › Starter / Pro monthly refunds" };
       const age = daysBetween(sub.lastCharge.date, SIM_TODAY);
       if (age > 14)
-        return { status: "denied", message: `The annual charge is ${age} days old; the refund window is 14 days. Auto-renewal can be turned off instead.`, policy: "refund-policy › Pro annual refunds" };
+        return { status: "denied", message: `The annual charge is ${age} days old; the refund window is 14 days. Auto-renewal can be turned off instead.`, customer: `Your annual charge was ${age} days ago, which is outside the 14-day refund window. I can turn off auto-renewal so it doesn't renew next year.`, policy: "refund-policy › Pro annual refunds" };
       const used = Math.round(((sub.lastCharge.amount * age) / 365) * 100) / 100;
       const max = Math.round((sub.lastCharge.amount - used) * 100) / 100;
       const amount = Math.min(Number(params.amount ?? max) || max, max);
       if (amount > 2500)
-        return { status: "needs_escalation", amount, message: `Refund of ${money(amount)} exceeds the $2,500 agent limit; Finance must approve via billing-tier2.`, policy: "refund-policy › Approval limits" };
+        return { status: "needs_escalation", amount, message: `Refund of ${money(amount)} exceeds the $2,500 agent limit; Finance must approve via billing-tier2.`, customer: `A refund of ${money(amount)} is above what I can approve myself, so it needs sign-off from our Finance team.`, policy: "refund-policy › Approval limits" };
       con.status = "active";
       sub.autoRenew = false;
       return record({
@@ -128,17 +130,17 @@ function runAction(ctx: ToolContext, action: string, params: Record<string, unkn
     }
     case "apply_service_credit": {
       if (sub.tier !== "enterprise")
-        return { status: "denied", message: "Service credits apply only to Enterprise contracts.", policy: "sla-and-service-credits" };
+        return { status: "denied", message: "Service credits apply only to Enterprise contracts.", customer: "Service credits are part of the Enterprise uptime commitment, so they don't apply to your plan.", policy: "sla-and-service-credits" };
       const month = String(params.month ?? "");
       const uptime = con.uptimeByMonth?.[month];
       if (uptime === undefined)
         return { status: "denied", message: `No uptime record for "${month}". Available months: ${Object.keys(con.uptimeByMonth ?? {}).join(", ")}.`, policy: "sla-and-service-credits › Claiming a credit" };
       const pct = uptime >= 99.95 ? 0 : uptime >= 99 ? 10 : uptime >= 95 ? 25 : 50;
       if (pct === 0)
-        return { status: "denied", message: `Uptime for ${month} was ${uptime}%, which meets the 99.95% commitment; no credit is due.`, policy: "sla-and-service-credits › Service credit schedule" };
+        return { status: "denied", message: `Uptime for ${month} was ${uptime}%, which meets the 99.95% commitment; no credit is due.`, customer: `Your measured uptime for ${month} was ${uptime}%, which meets our 99.95% commitment, so no credit is due for that month.`, policy: "sla-and-service-credits › Service credit schedule" };
       const amount = Math.round(sub.lastCharge.amount * pct) / 100;
       if (pct > 25)
-        return { status: "needs_escalation", amount, message: `A ${pct}% credit needs CSM approval.`, policy: "sla-and-service-credits › Approval limits for credits" };
+        return { status: "needs_escalation", amount, message: `A ${pct}% credit needs CSM approval.`, customer: `A ${pct}% credit needs approval from your account manager.`, policy: "sla-and-service-credits › Approval limits for credits" };
       return record({
         status: "completed",
         amount,
@@ -150,20 +152,20 @@ function runAction(ctx: ToolContext, action: string, params: Record<string, unkn
     }
     case "retry_payment": {
       if (con.status !== "past_due")
-        return { status: "denied", message: "There is no failed payment to retry; the account is in good standing.", policy: "billing-and-invoices › Failed payments" };
+        return { status: "denied", message: "There is no failed payment to retry; the account is in good standing.", customer: "There's no failed payment on your account — it's in good standing.", policy: "billing-and-invoices › Failed payments" };
       con.status = "active";
       sub.lastCharge = { ...sub.lastCharge, method: sub.lastCharge.method.replace(" (declined)", "") + " — retry succeeded" };
       return record({ status: "completed", amount: sub.lastCharge.amount, proposal: `retry the ${money(sub.lastCharge.amount)} payment on your card on file now; if it succeeds your workspace is active again immediately.`, confirmation: ticketId("PY"), message: `Payment retry of ${money(sub.lastCharge.amount)} succeeded; the workspace is active again.`, policy: "billing-and-invoices › Past-due accounts" });
     }
     case "reset_mfa": {
       if (sub.tier === "enterprise")
-        return { status: "denied", message: "Enterprise users sign in through their identity provider; their workspace admin must reset MFA there.", policy: "account-security-and-mfa › MFA resets on Enterprise" };
+        return { status: "denied", message: "Enterprise users sign in through their identity provider; their workspace admin must reset MFA there.", customer: "Your workspace signs in through your company's identity provider, so your admin resets MFA there — I can't do it from here.", policy: "account-security-and-mfa › MFA resets on Enterprise" };
       return record({ status: "completed", proposal: "queue an MFA reset with a 24-hour security hold and email a cancellation link to your account address.", confirmation: ticketId("MFA"), message: "MFA reset queued with a 24-hour security hold; a cancellation link was emailed to the account address.", policy: "account-security-and-mfa › MFA resets on Starter and Pro" });
     }
     case "change_seats": {
       const seats = Number(params.seats);
       if (!Number.isFinite(seats) || seats < 1) return { status: "denied", message: "Provide the new total seat count.", policy: "guide-pro › Seat changes" };
-      if (sub.tier === "enterprise") return { status: "needs_escalation", message: "Enterprise seat true-ups go through the CSM.", policy: "guide-enterprise › Working with the CSM" };
+      if (sub.tier === "enterprise") return { status: "needs_escalation", message: "Enterprise seat true-ups go through the CSM.", customer: "Seat changes on an Enterprise contract go through your account manager.", policy: "guide-enterprise › Working with the CSM" };
       const cap = sub.tier === "starter" ? 5 : 200;
       if (seats > cap) return { status: "denied", message: `${sub.tier} allows at most ${cap} seats${sub.tier === "starter" ? "; upgrading to Pro would allow more" : ""}.`, policy: "plans-and-tiers" };
       const prev = sub.seats;
@@ -172,7 +174,7 @@ function runAction(ctx: ToolContext, action: string, params: Record<string, unkn
     }
     case "upgrade_plan": {
       const target = String(params.target_tier ?? "");
-      if (target === "enterprise") return { status: "needs_escalation", message: "Upgrades to Enterprise need a signed order form; hand to the Enterprise sales queue.", policy: "plans-and-tiers › Changing tiers" };
+      if (target === "enterprise") return { status: "needs_escalation", message: "Upgrades to Enterprise need a signed order form; hand to the Enterprise sales queue.", customer: "Moving to Enterprise needs a signed order form, so our Enterprise team will take it from here.", policy: "plans-and-tiers › Changing tiers" };
       if (sub.tier === "starter" && target === "pro") {
         sub.tier = "pro";
         sub.pricePerSeat = 29;
@@ -181,7 +183,7 @@ function runAction(ctx: ToolContext, action: string, params: Record<string, unkn
       return { status: "denied", message: `Cannot change from ${sub.tier} to "${target}" through support.`, policy: "plans-and-tiers › Changing tiers" };
     }
     case "cancel_subscription": {
-      if (sub.tier === "enterprise") return { status: "needs_escalation", message: "Enterprise contracts can't be cancelled early through support; the CSM negotiates termination.", policy: "cancellation-and-contracts › Enterprise non-renewal" };
+      if (sub.tier === "enterprise") return { status: "needs_escalation", message: "Enterprise contracts can't be cancelled early through support; the CSM negotiates termination.", customer: "Enterprise contracts can't be cancelled early through support; your account manager handles that.", policy: "cancellation-and-contracts › Enterprise non-renewal" };
       sub.autoRenew = false;
       return record({ status: "completed", proposal: sub.billing === "annual" ? `turn off auto-renewal so your plan ends on ${con.termEnd}.` : `cancel at the end of your current period (${con.termEnd}), with no partial refund.`, confirmation: ticketId("CX"), message: sub.billing === "annual" ? `Auto-renewal turned off; the plan stays active until ${con.termEnd}.` : `Cancellation scheduled for the end of the current period (${con.termEnd}); no partial refund.`, policy: "cancellation-and-contracts" });
     }

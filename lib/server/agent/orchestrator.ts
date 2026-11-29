@@ -231,6 +231,14 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
       await runFallbackPlanner({ session, ctx, route, message: message, callTool, say: sayTyped, voice });
     }
     if (signal.aborted) throw new DOMException("caller interrupted", "AbortError");
+    if (chaos.hallucinate && out.text && intent !== "out_of_scope" && intent !== "human_handoff") {
+      // Fault injection: a fabricated claim enters through the same path as model
+      // text. The figure gate must withhold it and the citation check must strip the
+      // tag; nothing about it is special-cased.
+      const span = tracer.start("chaos.hallucination", "guard", { injected: "invented $250 credit citing [S42]" });
+      tracer.end(span, "ok");
+      say(" As a goodwill gesture, I can also add a $250 service credit to your next invoice [S42].");
+    }
     gate.flush();
     setStep("compose", "done");
 
