@@ -5,7 +5,7 @@ Switchboard is the support desk for **Kiln Workspace**, a fictional SaaS product
 **Live:** https://switchboard-support-agent.vercel.app
 
 ```
-Next.js 16 (App Router) · TypeScript · Claude (Opus 5.5 agent, Haiku 5.5 router/judge)
+Next.js 16 (App Router) · TypeScript · DeepSeek via OpenRouter (default) or Claude (Opus 5.5 agent, Haiku 5.5 router/judge)
 Postgres + pgvector (Neon) · bge embeddings + cross-encoder rerank · SSE · Web Speech API voice · zero-key fallback engine
 ```
 
@@ -260,6 +260,12 @@ The **fault-injection panel** (left rail) adds LLM timeouts, 429s, slow tools an
   - Replies are spoken whenever voice mode is on, including questions typed while in voice mode. Earlier versions only spoke when the microphone had started, so a typed question in voice mode got a silent answer.
 - **Playback and barge-in:** clips are decoded with Web Audio and pass through an `AnalyserNode`, so the scope shows the agent's real waveform. Barge-in (energy above an adaptive threshold, the Space key or Stop) aborts pending TTS requests, stops the current clip and aborts the in-flight turn on the server.
 - **Text normalisation:** `[S#]` tags, en-dash ranges ("5–7" becomes "5 to 7") and "%" are normalised before speech. Kokoro itself reads amounts ("$1,701.86"), years and decimals.
+
+## LLM providers
+
+- **OpenRouter (used when `OPENROUTER_API_KEY` is set). The default model is `deepseek/deepseek-v4.1-flash`.** It streams chat completions with OpenAI-style function calling over the same seven tools, with `reasoning: {effort: "low"}` shown in the trace. The router and the grounding judge use JSON mode plus zod validation, and fall back to the heuristics if the JSON is malformed. Cost per call is OpenRouter's own `usage.cost`. 429 and 5xx responses and timeouts map to the same degraded-mode handover as the Anthropic errors.
+- **Anthropic (used when only `ANTHROPIC_API_KEY` is set):** details below.
+- **Neither key set:** the deterministic engine runs everything.
 
 ## Claude usage
 

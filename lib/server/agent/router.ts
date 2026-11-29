@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { getClient, estimateCost } from "../llm";
-import { config } from "../config";
+import { config, llmProvider } from "../config";
+import { jsonChat } from "../openrouter";
 import { ROUTER_SYSTEM } from "./prompts";
 import type { HistoryItem } from "@/lib/shared/types";
 
@@ -44,6 +45,7 @@ function classify(m: string): Route {
 }
 
 export async function llmRoute(message: string, recent: HistoryItem[], signal?: AbortSignal) {
+  if (llmProvider() === "openrouter") return orRoute(message, recent, signal);
   const client = getClient();
   const context = recent
     .slice(-4)
@@ -65,5 +67,25 @@ export async function llmRoute(message: string, recent: HistoryItem[], signal?: 
     route,
     usage: res.usage,
     cost: estimateCost(config.judgeModel, res.usage),
+  };
+}
+
+/** Same router on OpenRouter (DeepSeek): JSON mode + zod validation, heuristic if malformed. */
+async function orRoute(message: string, recent: HistoryItem[], signal?: AbortSignal) {
+  const context = recent
+    .slice(-4)
+    .map((h) => `${h.role === "user" ? "Customer" : "Agent"}: ${h.text.slice(0, 300)}`)
+    .join("\n");
+  const r = await jsonChat({
+    model: config.openrouterJudgeModel,
+    system: `${ROUTER_SYSTEM}\n\nRespond with ONLY a JSON object: {"intent": one of "policy_question"|"account_action"|"human_handoff"|"smalltalk"|"out_of_scope", "search_query": string (standalone policy search query, or ""), "reason": short phrase}.`,
+    user: `Recent conversation:\n${context || "(none)"}\n\nMessage to classify:\n${message}`,
+    signal,
+  });
+  const ok = RouteSchema.safeParse(r.parsed);
+  return {
+    route: ok.success ? ok.data : heuristicRoute(message, recent),
+    usage: { input_tokens: r.usage.prompt_tokens, output_tokens: r.usage.completion_tokens, cache_read_input_tokens: 0 },
+    cost: r.usage.cost ?? 0,
   };
 }

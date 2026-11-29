@@ -10,7 +10,7 @@ import { Instruments } from "./Instruments";
 import { Rail } from "./Rail";
 
 interface Health {
-  llm: { engine: "claude" | "fallback"; agent?: string; reason?: string };
+  llm: { engine: "llm" | "fallback"; provider?: string; agent?: string; reason?: string };
   rag: { ok: boolean; kind?: string; chunks?: number; embedder?: string; fallbackReason?: string | null };
   thresholds: { answer: number; escalate: number };
   chaosEnabled: boolean;
@@ -104,7 +104,7 @@ export default function Console() {
 
   const last = agent.turns[agent.turns.length - 1];
   const lastDegraded = last?.degraded.find((d) => d.cause !== "no_api_key" && d.cause !== "tool_outage");
-  const llmLamp = !health ? "off" : agent.busy && last?.engine === "claude" ? "signal" : lastDegraded && last?.live ? "alarm" : health.llm.engine === "claude" ? (lastDegraded ? "amber" : "go") : "amber";
+  const llmLamp = !health ? "off" : agent.busy && last?.engine === "llm" ? "signal" : lastDegraded && last?.live ? "alarm" : health.llm.engine === "llm" ? (lastDegraded ? "amber" : "go") : "amber";
   const ragLamp = !health ? "off" : !health.rag.ok ? "alarm" : health.rag.kind === "pgvector" ? "go" : "amber";
   const voiceLamp = voice.state === "off" ? "off" : voice.state === "speaking" ? "signal" : "go";
   const lastSentence = last?.channel === "voice" ? (last.agentText.replace(/\[S\d+\]/g, "").split(/(?<=[.!?])\s+/).filter(Boolean).slice(-1)[0] ?? "") : "";
@@ -123,7 +123,7 @@ export default function Console() {
           <div className="lamp" data-s={llmLamp}>
             <i />
             <b>LLM</b>
-            <span>{health ? (health.llm.engine === "claude" ? (health.llm.agent ?? "claude").replace("claude-", "") : "fallback engine") : "…"}</span>
+            <span>{health ? (health.llm.engine === "llm" ? (health.llm.agent ?? "llm").replace(/^[a-z-]+\//, "").replace("claude-", "") : "fallback engine") : "…"}</span>
           </div>
           <div className="lamp" data-s={ragLamp}>
             <i />
@@ -155,7 +155,7 @@ export default function Console() {
         chaos={chaos}
         setChaos={setChaos}
         chaosEnabled={health?.chaosEnabled ?? true}
-        llmLive={health?.llm.engine === "claude"}
+        llmLive={health?.llm.engine === "llm"}
         onPick={(t) => (mode === "voice" ? send(t, "voice") : (setInput(t), inputRef.current?.focus()))}
         onReset={() => {
           voice.stopSpeaking();
@@ -246,7 +246,7 @@ export default function Console() {
                   </button>
                 ))}
               </div>
-              <span className="label">{health?.llm.engine === "fallback" ? "offline engine · add ANTHROPIC_API_KEY for Claude" : "streaming · SSE"}</span>
+              <span className="label">{health?.llm.engine === "fallback" ? "offline engine · add an LLM key" : "streaming · SSE"}</span>
             </div>
           </div>
         </div>

@@ -2,6 +2,10 @@ const num = (v: string | undefined, d: number) => (v && !Number.isNaN(Number(v))
 
 export const config = {
   anthropicKey: process.env.ANTHROPIC_API_KEY || "",
+  /** OpenRouter (e.g. DeepSeek). Takes precedence over Anthropic when set. */
+  openrouterKey: process.env.OPENROUTER_API_KEY || "",
+  openrouterModel: process.env.OPENROUTER_MODEL || "deepseek/deepseek-v4.1-flash",
+  openrouterJudgeModel: process.env.OPENROUTER_JUDGE_MODEL || process.env.OPENROUTER_MODEL || "deepseek/deepseek-v4.1-flash",
   agentModel: process.env.AGENT_MODEL || "claude-opus-5-5",
   judgeModel: process.env.JUDGE_MODEL || "claude-haiku-5-5",
   agentEffort: (process.env.AGENT_EFFORT || "low") as "low" | "medium" | "high",
@@ -26,4 +30,11 @@ export const config = {
   maxAgentIterations: 8,
 };
 
-export const llmEnabled = () => Boolean(config.anthropicKey);
+export type LlmProvider = "openrouter" | "anthropic" | "none";
+export const llmProvider = (): LlmProvider => (config.openrouterKey ? "openrouter" : config.anthropicKey ? "anthropic" : "none");
+export const llmEnabled = () => llmProvider() !== "none";
+/** model names for the active provider */
+export const activeModels = () =>
+  llmProvider() === "openrouter"
+    ? { agent: config.openrouterModel, judge: config.openrouterJudgeModel }
+    : { agent: config.agentModel, judge: config.judgeModel };

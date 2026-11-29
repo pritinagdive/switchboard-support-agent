@@ -5,7 +5,7 @@ export type Channel = "chat" | "voice";
 export type Tier = "starter" | "pro" | "enterprise";
 export type StepId = "route" | "retrieve" | "tools" | "compose" | "verify";
 export type StepStatus = "pending" | "active" | "done" | "skipped" | "error";
-export type Engine = "claude" | "fallback";
+export type Engine = "llm" | "fallback";
 
 export interface CitationCheckLite {
   ref: string;

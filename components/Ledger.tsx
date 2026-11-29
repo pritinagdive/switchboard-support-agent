@@ -63,7 +63,7 @@ export function Ledger({ turns, thresholds }: { turns: Turn[]; thresholds: { ans
 
 function AgentEntry({ turn: t, thresholds }: { turn: Turn; thresholds: { answer: number; escalate: number } }) {
   const showPath = !t.restored;
-  const engineLabel = t.engine === "claude" ? (t.model ?? "claude").replace("claude-", "claude ").replace(/-(\d)-(\d)$/, " $1.$2") : t.engine === "fallback" ? "fallback engine" : "";
+  const engineLabel = t.engine === "llm" ? (t.model ?? "llm").replace(/^[a-z-]+\//, "").replace("claude-", "claude ") : t.engine === "fallback" ? "fallback engine" : "";
   return (
     <article className="entry agent" aria-live={t.live ? "polite" : undefined}>
       <div className="gutter">

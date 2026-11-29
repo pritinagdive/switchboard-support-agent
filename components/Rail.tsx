@@ -84,14 +84,14 @@ export function Rail(props: {
           <label className="fault">
             <span>
               LLM timeout
-              <small>{props.llmLive ? "Claude call times out → fallback engine" : "needs ANTHROPIC_API_KEY (already on fallback)"}</small>
+              <small>{props.llmLive ? "LLM call times out → fallback engine" : "needs an LLM key (already on fallback)"}</small>
             </span>
             <input type="checkbox" className="toggle" checked={props.chaos.llmTimeout} disabled={!props.chaosEnabled || !props.llmLive} onChange={(e) => set({ llmTimeout: e.target.checked })} />
           </label>
           <label className="fault">
             <span>
               Rate limit 429
-              <small>{props.llmLive ? "router + agent rejected upstream" : "needs ANTHROPIC_API_KEY"}</small>
+              <small>{props.llmLive ? "router + agent rejected upstream" : "needs an LLM key"}</small>
             </span>
             <input type="checkbox" className="toggle" checked={props.chaos.rateLimit} disabled={!props.chaosEnabled || !props.llmLive} onChange={(e) => set({ rateLimit: e.target.checked })} />
           </label>

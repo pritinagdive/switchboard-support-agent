@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { getClient, estimateCost } from "../llm";
-import { config } from "../config";
+import { config, llmProvider } from "../config";
+import { jsonChat } from "../openrouter";
 import { terms } from "../rag/text";
 
 // Secondary verification: after the answer streams, check every factual claim
@@ -20,6 +21,20 @@ const JUDGE_SYSTEM = `You are a strict grounding checker for a customer-support 
 - unsupported: a core claim is not in the evidence or contradicts it`;
 
 export async function llmVerify(answer: string, evidence: string, signal?: AbortSignal) {
+  if (llmProvider() === "openrouter") {
+    const r = await jsonChat({
+      model: config.openrouterJudgeModel,
+      system: `${JUDGE_SYSTEM}\n\nRespond with ONLY a JSON object: {"verdict": "supported"|"partial"|"unsupported", "unsupported_claims": string[]}.`,
+      user: `EVIDENCE:\n${evidence.slice(0, 12000)}\n\nANSWER:\n${answer}`,
+      signal,
+    });
+    const ok = VerdictSchema.safeParse(r.parsed);
+    return {
+      verdict: ok.success ? ok.data : heuristicVerify(answer, evidence),
+      usage: { input_tokens: r.usage.prompt_tokens, output_tokens: r.usage.completion_tokens },
+      cost: r.usage.cost ?? 0,
+    };
+  }
   const client = getClient();
   const res = await client.messages.parse(
     {

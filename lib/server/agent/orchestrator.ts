@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
-import { config, llmEnabled } from "../config";
+import { activeModels, config, llmEnabled, llmProvider } from "../config";
+import { streamChat, type ORMessage, type ORTool } from "../openrouter";
 import { getClient, estimateCost, classifyUpstreamError, InjectedUpstreamError } from "../llm";
 import { Tracer } from "../trace";
 import { loadSession, saveSession, type SessionState } from "../memory/sessionStore";
@@ -42,7 +43,8 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
   const tracer = new Tracer(emit);
   const turnId = `t_${Date.now().toString(36)}`;
   const voice = req.channel === "voice";
-  let engine: Engine = llmEnabled() ? "claude" : "fallback";
+  let engine: Engine = llmEnabled() ? "llm" : "fallback";
+  const models = activeModels();
   const steps = new Map<StepId, StepStatus>();
   const setStep = (step: StepId, status: StepStatus, detail?: string) => {
     if (steps.get(step) === status && !detail) return;
@@ -57,8 +59,8 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
   let intent: Route["intent"] | undefined;
   let lastGrounding: { confidence: number; band: string; verdict: string } | null = null;
 
-  emit({ type: "turn_start", turnId, channel: req.channel, engine, model: engine === "claude" ? config.agentModel : "deterministic-planner" });
-  if (!llmEnabled()) emit({ type: "degraded", cause: "no_api_key", message: "No ANTHROPIC_API_KEY — running the deterministic engine (same tools, RAG and guards)." });
+  emit({ type: "turn_start", turnId, channel: req.channel, engine, model: engine === "llm" ? models.agent : "deterministic-planner" });
+  if (!llmEnabled()) emit({ type: "degraded", cause: "no_api_key", message: "No LLM key — running the deterministic engine (same tools, RAG and guards)." });
 
   const priorHistory = [...session.history];
   session.history.push({ role: "user", text: message, channel: req.channel, ts: Date.now(), turnId });
@@ -188,8 +190,8 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
     let route: Route;
     if (session.pendingAction && isAffirmative(message)) {
       route = { intent: "account_action", search_query: "", reason: "confirming pending action" };
-    } else if (engine === "claude") {
-      const span = tracer.start("route", "llm", { model: config.judgeModel });
+    } else if (engine === "llm") {
+      const span = tracer.start("route", "llm", { model: models.judge });
       try {
         if (chaos.rateLimit) throw new InjectedUpstreamError("rate_limit");
         const r = await llmRoute(message, priorHistory, signal);
@@ -215,9 +217,9 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
     setStep("route", "done", route.intent.replace("_", " "));
 
     // ── AGENT ──
-    if (engine === "claude") {
+    if (engine === "llm") {
       try {
-        await claudeLoop();
+        await (llmProvider() === "openrouter" ? openrouterLoop() : claudeLoop());
       } catch (e) {
         if (signal.aborted) throw e;
         const c = classifyUpstreamError(e);
@@ -283,7 +285,7 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
         turnId,
         channel: req.channel,
         engine,
-        model: engine === "claude" ? config.agentModel : "deterministic-planner",
+        model: engine === "llm" ? models.agent : "deterministic-planner",
         intent,
         spans: tracer.spans,
         retrieval: ctx.retrievals.map((r) => ({ query: r.query, hits: r.hits, confidence: r.confidence, band: r.band, reranker: r.reranker, rerankMs: r.rerankMs })),
@@ -387,6 +389,67 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
   }
 
   // ───────────────────────────────────────────────────────────────────────────
+  // OpenRouter tool-use loop (DeepSeek), OpenAI-compatible function calling
+  // ───────────────────────────────────────────────────────────────────────────
+  async function openrouterLoop() {
+    const tools: ORTool[] = claudeTools().map((t) => ({
+      type: "function",
+      function: { name: t.name, description: t.description ?? "", parameters: t.input_schema as Record<string, unknown> },
+    }));
+    // stable instructions + this turn's authoritative context in the system prompt
+    const system = `${AGENT_SYSTEM}\n\n${contextNote(session, voice, !!pin)}`;
+    const messages: ORMessage[] = [
+      { role: "system", content: system },
+      ...buildHistory(priorHistory, session).map((m) => ({ role: m.role as "user" | "assistant", content: String(m.content) })),
+      { role: "user", content: message },
+    ];
+    promptSnapshot = { system, messages: redactForTrace(messages.slice(1) as never) };
+
+    for (let iter = 0; iter < config.maxAgentIterations; iter++) {
+      if (chaos.llmTimeout) throw new InjectedUpstreamError("timeout");
+      if (chaos.rateLimit) throw new InjectedUpstreamError("rate_limit");
+      const span = tracer.start(`agent.step ${iter + 1}`, "llm", { model: models.agent });
+      const r = await streamChat({
+        model: models.agent,
+        messages,
+        tools,
+        maxTokens: 4000,
+        reasoning: { effort: config.agentEffort },
+        onText: (d) => say(d),
+        signal,
+      });
+      if (r.reasoning.trim()) reasoning.push(r.reasoning.trim());
+      const cost = r.usage.cost ?? 0;
+      tracer.addUsage({ input: r.usage.prompt_tokens, output: r.usage.completion_tokens, cacheRead: r.usage.prompt_tokens_details?.cached_tokens ?? 0, cost });
+      tracer.end(span, "ok", { in: r.usage.prompt_tokens, out: r.usage.completion_tokens, cost, stop: r.finishReason ?? "", served_by: r.model });
+
+      if (!r.toolCalls.length) {
+        if (!out.text.trim() && !r.content.trim()) say("Sorry, I didn't catch that — could you say it another way?");
+        return;
+      }
+      if (r.finishReason === "length") throw new Error("tool call truncated (max_tokens)");
+      messages.push({ role: "assistant", content: r.content || null, tool_calls: r.toolCalls });
+      gate.flush(); // release held text before tools run (see claudeLoop)
+      if (out.text && !/\s$/.test(out.text)) say(" ");
+      const results = await Promise.all(
+        r.toolCalls.map(async (tc) => {
+          let input: Record<string, unknown>;
+          try {
+            input = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
+          } catch {
+            return { role: "tool" as const, tool_call_id: tc.id, content: JSON.stringify({ error: "INVALID_JSON", received: tc.function.arguments.slice(0, 500) }) };
+          }
+          const res = await execTool(tc.function.name, input, tc.id);
+          return { role: "tool" as const, tool_call_id: tc.id, content: JSON.stringify(res.value).slice(0, 8000) };
+        }),
+      );
+      messages.push(...results);
+    }
+    say("\n\nI've hit my step limit on this one, so I'm handing it to a specialist.");
+    await execTool("escalate_to_human", { queue: "general", reason: "Agent step limit reached", summary: message.slice(0, 200) });
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
   // Grounding verification
   // ───────────────────────────────────────────────────────────────────────────
   async function verifyStep(route: Route) {
@@ -442,9 +505,9 @@ export async function runTurn(req: ChatRequest, emit: (e: AgentEvent) => void, s
       ...toolOutputs,
     ].join("\n");
     let verdict: Verdict;
-    const span = tracer.start("grounding.verify", "guard", { judge: engine === "claude" ? config.judgeModel : "lexical" });
+    const span = tracer.start("grounding.verify", "guard", { judge: engine === "llm" ? models.judge : "lexical" });
     try {
-      if (engine === "claude") {
+      if (engine === "llm") {
         const r = await llmVerify(out.text, evidence, signal);
         verdict = r.verdict;
         tracer.addUsage({ input: r.usage.input_tokens, output: r.usage.output_tokens, cacheRead: 0, cost: r.cost });

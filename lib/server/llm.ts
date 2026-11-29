@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { config } from "./config";
+import { OpenRouterError } from "./openrouter";
 
 const g = globalThis as unknown as { __anthropic?: Anthropic };
 
@@ -48,6 +49,15 @@ export class InjectedUpstreamError extends Error {
 
 export function classifyUpstreamError(e: unknown): { cause: UpstreamCause; message: string; retryable: boolean } {
   if (e instanceof InjectedUpstreamError) return { cause: e.cause, message: e.message, retryable: true };
+  if (e instanceof OpenRouterError) {
+    if (e.status === 429) return { cause: "rate_limit", message: "LLM rate limit reached (OpenRouter 429)", retryable: true };
+    if (e.status === 408 || e.status === 524) return { cause: "timeout", message: "LLM provider timed out", retryable: true };
+    if (e.status >= 500) return { cause: "overloaded", message: `LLM provider error (${e.status})`, retryable: true };
+    if (e.status === 402) return { cause: "upstream_error", message: "OpenRouter credits exhausted (402)", retryable: false };
+    return { cause: "upstream_error", message: `LLM request rejected (${e.status})`, retryable: false };
+  }
+  if ((e as Error)?.name === "TimeoutError") return { cause: "timeout", message: "LLM did not respond in time", retryable: true };
+  if (e instanceof TypeError && /fetch/i.test(e.message)) return { cause: "timeout", message: "Could not reach the LLM provider", retryable: true };
   if (e instanceof Anthropic.APIConnectionTimeoutError) return { cause: "timeout", message: "Claude did not respond in time", retryable: true };
   if (e instanceof Anthropic.RateLimitError) return { cause: "rate_limit", message: "Claude rate limit reached", retryable: true };
   if (e instanceof Anthropic.InternalServerError) return { cause: "overloaded", message: `Claude upstream error (${e.status})`, retryable: true };
