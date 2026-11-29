@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, type MutableRefObject } from "react";
 import type { VoiceState } from "@/lib/client/useVoice";
-import { KOKORO_VOICES, gpuAvailable, type KokoroMode, type KokoroStatus, type KokoroVoiceId } from "@/lib/client/kokoroVoice";
+import { SERVER_VOICES, type ServerVoiceId, type ServerVoiceStatus } from "@/lib/client/serverVoice";
 
 const STATE_LABEL: Record<VoiceState, string> = {
   off: "line idle",
@@ -23,13 +23,11 @@ export function VoiceDeck(props: {
   agentLevel: MutableRefObject<number>;
   getAgentWaveform: (out: Float32Array<ArrayBuffer>) => boolean;
   lastAgentLine?: string;
-  engine: "kokoro" | "browser";
-  setEngine: (e: "kokoro" | "browser") => void;
-  kokoro: { status: KokoroStatus; pct?: number; error?: string; loadMs?: number; lastGenMs?: number };
-  kokoroVoice: KokoroVoiceId;
-  setKokoroVoice: (v: KokoroVoiceId) => void;
-  kokoroMode: KokoroMode;
-  setKokoroMode: (m: KokoroMode) => void;
+  engine: "server" | "browser";
+  setEngine: (e: "server" | "browser") => void;
+  tts: { status: ServerVoiceStatus; warmMs?: number; error?: string; lastTtsMs?: number; fallbacks?: number };
+  ttsVoice: ServerVoiceId;
+  setTtsVoice: (v: ServerVoiceId) => void;
   preview: () => void;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -170,48 +168,37 @@ export function VoiceDeck(props: {
       <div className="voice-picker">
         <span className="label">Voice</span>
         <div className="seg" role="group" aria-label="Voice engine">
-          <button aria-pressed={props.engine === "kokoro"} onClick={() => props.setEngine("kokoro")}>
-            Neural · Kokoro
+          <button aria-pressed={props.engine === "server"} onClick={() => props.setEngine("server")}>
+            Neural · server
           </button>
           <button aria-pressed={props.engine === "browser"} onClick={() => props.setEngine("browser")}>
             Browser
           </button>
         </div>
-        {props.engine === "kokoro" && (
+        {props.engine === "server" && (
           <>
-            <select value={props.kokoroVoice} onChange={(e) => props.setKokoroVoice(e.target.value as KokoroVoiceId)} aria-label="Neural voice">
-              {KOKORO_VOICES.map((v) => (
+            <select value={props.ttsVoice} onChange={(e) => props.setTtsVoice(e.target.value as ServerVoiceId)} aria-label="Neural voice">
+              {SERVER_VOICES.map((v) => (
                 <option key={v.id} value={v.id}>
                   {v.label} — {v.note}
                 </option>
               ))}
             </select>
-            {gpuAvailable() && (
-              <select value={props.kokoroMode} onChange={(e) => props.setKokoroMode(e.target.value as KokoroMode)} aria-label="Voice engine speed" title="GPU mode downloads a larger model once, then generates speech much faster">
-                <option value="cpu">CPU · 90 MB</option>
-                <option value="gpu">GPU · 330 MB · faster</option>
-              </select>
-            )}
-            <span className="kstatus" data-s={props.kokoro.status}>
-              {props.kokoro.status === "idle" && `loads on first use (~${props.kokoroMode === "gpu" ? 330 : 90} MB, cached)`}
-              {props.kokoro.status === "loading" && (
-                <>
-                  <i style={{ width: `${props.kokoro.pct ?? 0}%` }} />
-                  downloading voice model {props.kokoro.pct ?? 0}% · browser voice until ready
-                </>
-              )}
-              {props.kokoro.status === "ready" && `ready${props.kokoro.lastGenMs ? ` · last sentence ${(props.kokoro.lastGenMs / 1000).toFixed(1)}s to generate` : ""}`}
-              {props.kokoro.status === "error" && `unavailable (${props.kokoro.error?.slice(0, 60)}) · using browser voice`}
-              {props.kokoro.status === "unsupported" && "not supported here · using browser voice"}
+            <span className="kstatus" data-s={props.tts.status === "degraded" ? "error" : props.tts.status}>
+              {props.tts.status === "idle" && "Kokoro-82M on our server · nothing to download"}
+              {props.tts.status === "warming" && "waking the server voice…"}
+              {props.tts.status === "ready" &&
+                `ready${props.tts.lastTtsMs ? ` · last clip synthesised in ${(props.tts.lastTtsMs / 1000).toFixed(1)}s` : props.tts.warmMs ? ` · warmed in ${(props.tts.warmMs / 1000).toFixed(1)}s` : ""}`}
+              {props.tts.status === "degraded" && `${props.tts.error ?? "server voice issue"} · browser voice filling in`}
             </span>
           </>
         )}
-        <button className="hwbtn" onClick={props.preview} disabled={props.engine === "kokoro" && props.kokoro.status !== "ready"}>
+        <button className="hwbtn" onClick={props.preview}>
           ▶ preview
         </button>
       </div>
       <div className="voice-note">
-        <span>{props.error ?? `Web Speech recognition · ${props.engine === "kokoro" ? "Kokoro-82M (on-device)" : "speechSynthesis"} · energy-based barge-in`}</span>
+        <span>{props.error ?? `Web Speech recognition · ${props.engine === "server" ? "Kokoro-82M (server)" : "speechSynthesis"} · energy-based barge-in`}</span>
         <span>Space = interrupt · headphones reduce echo</span>
       </div>
     </section>

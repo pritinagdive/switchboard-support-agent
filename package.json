@@ -13,10 +13,9 @@
     "test": "tsx --test tests/*.test.mts",
     "eval:holdout": "tsx --env-file-if-exists=.env.local scripts/eval.mts --holdout",
     "models": "tsx scripts/fetch-models.mts",
-    "prebuild": "tsx scripts/build-worker.mts && tsx scripts/fetch-models.mts",
-    "predev": "tsx scripts/build-worker.mts && tsx scripts/fetch-models.mts",
-    "eval:citations": "tsx scripts/citation-eval.mts",
-    "worker": "tsx scripts/build-worker.mts"
+    "prebuild": "tsx scripts/fetch-models.mts",
+    "predev": "tsx scripts/fetch-models.mts",
+    "eval:citations": "tsx scripts/citation-eval.mts"
   },
   "engines": {
     "node": ">=22"
@@ -38,5 +37,10 @@
     "@types/react-dom": "^19.3.0",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3"
+  },
+  "overrides": {
+    "kokoro-js": {
+      "@huggingface/transformers": "$@huggingface/transformers"
+    }
   }
 }

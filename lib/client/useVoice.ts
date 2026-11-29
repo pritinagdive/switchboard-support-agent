@@ -2,13 +2,14 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { takeSpeechChunks } from "./speechChunks";
-import { KokoroVoice, gpuAvailable, type KokoroMode, type KokoroStatus, type KokoroVoiceId } from "./kokoroVoice";
+import { ServerVoice, type ServerVoiceId, type ServerVoiceStatus } from "./serverVoice";
 
 // Real-time voice:
 //   • Web Speech API recognition (continuous, interim results) → live transcript
 //   • getUserMedia + AnalyserNode → real mic waveform and energy-based barge-in
-//   • Kokoro-82M neural TTS in a Web Worker, fed sentence-by-sentence while tokens
-//     stream (falls back to the browser's speechSynthesis while loading / if unavailable)
+//   • speech synthesised on OUR server (/api/tts, Kokoro-82M), requested clause by
+//     clause while tokens stream and played in order; the browser downloads no model.
+//     Any chunk the server can't deliver is spoken by the browser's speechSynthesis.
 // Barge-in: if the caller's mic energy stays above an adaptive threshold while the
 // agent is speaking, TTS is cancelled and the in-flight turn is aborted server-side.
 
@@ -75,38 +76,42 @@ export function useVoice(opts: { onUtterance: (text: string) => void; onBargeIn:
   const agentBuf = useRef<Float32Array<ArrayBuffer> | null>(typeof window !== "undefined" ? new Float32Array(1024) : null);
   const muteRecognitionUntil = useRef(0);
 
-  // ── neural voice (Kokoro) ──
-  type Engine = "kokoro" | "browser";
-  const [engine, setEngineState] = useState<Engine>("kokoro");
-  const engineRef = useRef<Engine>("kokoro");
-  const [kokoro, setKokoro] = useState<{ status: KokoroStatus; pct?: number; error?: string; loadMs?: number; lastGenMs?: number }>({ status: "idle" });
-  const [kokoroVoice, setKokoroVoiceState] = useState<KokoroVoiceId>("af_heart");
-  const [kokoroMode, setKokoroModeState] = useState<KokoroMode>("cpu");
-  const modeRef = useRef<KokoroMode>("cpu");
+  // ── server neural voice ──
+  type Engine = "server" | "browser";
+  const [engine, setEngineState] = useState<Engine>("server");
+  const engineRef = useRef<Engine>("server");
+  const [tts, setTts] = useState<{ status: ServerVoiceStatus; warmMs?: number; error?: string; lastTtsMs?: number; fallbacks?: number }>({ status: "idle" });
+  const [ttsVoice, setTtsVoiceState] = useState<ServerVoiceId>("af_heart");
+  /** replies are spoken whenever voice mode is on — mic or not */
+  const enabled = useRef(false);
   const firstChunk = useRef(true); // the first chunk of a reply is cut short to start audio sooner
-  // default to the fast GPU engine where WebGPU exists (decided after mount: no SSR mismatch)
-  useEffect(() => {
-    if (gpuAvailable()) {
-      modeRef.current = "gpu";
-      setKokoroModeState("gpu");
-    }
-  }, []);
-  const kv = useRef<KokoroVoice | null>(null);
-  if (!kv.current && typeof window !== "undefined")
-    kv.current = new KokoroVoice({
-      onStatus: (status, info) => setKokoro((k) => ({ ...k, status, ...info })),
-      onStart: () => {
-        if (active.current && stateRef.current !== "interrupted") setState("speaking");
-      },
-      onIdle: () => {
-        if (active.current && stateRef.current === "speaking" && speakingCount.current === 0) {
-          muteRecognitionUntil.current = performance.now() + 350;
-          setState("listening");
-        }
-      },
-      onSentence: ({ genMs }) => setKokoro((k) => ({ ...k, lastGenMs: genMs })),
+  const sv = useRef<ServerVoice | null>(null);
+  const browserSpeak = (text: string) =>
+    new Promise<void>((resolve) => {
+      if (!window.speechSynthesis) return resolve();
+      const u = new SpeechSynthesisUtterance(text);
+      if (voiceRef.current) u.voice = voiceRef.current;
+      u.rate = 1.04;
+      u.onend = u.onerror = () => resolve();
+      window.speechSynthesis.speak(u);
     });
-  const useKokoro = () => engineRef.current === "kokoro" && kv.current?.status === "ready";
+  if (!sv.current && typeof window !== "undefined")
+    sv.current = new ServerVoice(
+      {
+        onStatus: (status, info) => setTts((k) => ({ ...k, status, ...info })),
+        onStart: () => {
+          if (enabled.current && stateRef.current !== "interrupted") setState("speaking");
+        },
+        onIdle: () => {
+          if (stateRef.current === "speaking") {
+            muteRecognitionUntil.current = performance.now() + 350;
+            setState(active.current ? "listening" : "off");
+          }
+        },
+      },
+      browserSpeak,
+    );
+  const useServer = () => engineRef.current === "server";
 
   useEffect(() => {
     setSupported({ recognition: !!getSR(), synthesis: typeof window !== "undefined" && "speechSynthesis" in window });
@@ -128,7 +133,7 @@ export function useVoice(opts: { onUtterance: (text: string) => void; onBargeIn:
     ttsBuf.current = "";
     firstChunk.current = true;
     speakingCount.current = 0;
-    kv.current?.stop();
+    sv.current?.stop();
     window.speechSynthesis?.cancel();
     agentLevel.current = 0;
   }, []);
@@ -136,13 +141,13 @@ export function useVoice(opts: { onUtterance: (text: string) => void; onBargeIn:
   const enqueue = useCallback((raw: string) => {
     const text = cleanForSpeech(raw);
     if (!text) return;
-    if (useKokoro() && kv.current!.speak(text)) return;
+    if (useServer() && sv.current) return sv.current.speak(text);
     if (!window.speechSynthesis) return;
     const u = new SpeechSynthesisUtterance(text);
     if (voiceRef.current) u.voice = voiceRef.current;
     u.rate = 1.04;
     u.onstart = () => {
-      if (active.current && stateRef.current !== "interrupted") setState("speaking");
+      if (enabled.current && stateRef.current !== "interrupted") setState("speaking");
       agentLevel.current = 0.6;
     };
     u.onboundary = () => {
@@ -150,10 +155,10 @@ export function useVoice(opts: { onUtterance: (text: string) => void; onBargeIn:
     };
     u.onend = u.onerror = () => {
       speakingCount.current = Math.max(0, speakingCount.current - 1);
-      if (speakingCount.current === 0 && active.current && stateRef.current === "speaking") {
+      if (speakingCount.current === 0 && stateRef.current === "speaking") {
         // brief guard so the tail of our own audio isn't transcribed as the caller
         muteRecognitionUntil.current = performance.now() + 350;
-        setState("listening");
+        setState(active.current ? "listening" : "off");
       }
     };
     speakingCount.current += 1;
@@ -162,9 +167,9 @@ export function useVoice(opts: { onUtterance: (text: string) => void; onBargeIn:
 
   const speakToken = useCallback(
     (t: string) => {
-      if (!active.current) return;
+      if (!enabled.current) return;
       ttsBuf.current += t;
-      const r = takeSpeechChunks(ttsBuf.current, { first: firstChunk.current, neural: !!useKokoro() });
+      const r = takeSpeechChunks(ttsBuf.current, { first: firstChunk.current, neural: useServer() });
       r.chunks.forEach((c) => enqueue(c));
       ttsBuf.current = r.rest;
       firstChunk.current = r.first;
@@ -174,21 +179,21 @@ export function useVoice(opts: { onUtterance: (text: string) => void; onBargeIn:
 
   const flushSpeech = useCallback(() => {
     firstChunk.current = true;
-    if (!active.current) return;
+    if (!enabled.current) return;
     if (ttsBuf.current.trim()) enqueue(ttsBuf.current);
     ttsBuf.current = "";
-    if (speakingCount.current === 0 && !kv.current?.busy && stateRef.current !== "interrupted") setState("listening");
+    if (speakingCount.current === 0 && !sv.current?.busy && stateRef.current !== "interrupted") setState(active.current ? "listening" : "off");
   }, [enqueue]);
 
   const setThinking = useCallback(() => {
-    if (active.current) setState("thinking");
+    if (enabled.current) setState("thinking");
   }, []);
 
   const bargeIn = useCallback(() => {
     stopSpeaking();
     optsRef.current.onBargeIn();
     setState("interrupted");
-    setTimeout(() => active.current && stateRef.current === "interrupted" && setState("listening"), 900);
+    setTimeout(() => stateRef.current === "interrupted" && setState(active.current ? "listening" : "off"), 900);
   }, [stopSpeaking]);
 
   // ── analyser loop: levels + barge-in detection ──
@@ -202,7 +207,7 @@ export function useVoice(opts: { onUtterance: (text: string) => void; onBargeIn:
       callerLevel.current = rms;
       const speaking = stateRef.current === "speaking";
       // real output level for the agent trace when the neural voice is playing
-      if (kv.current?.busy && agentBuf.current && kv.current.waveform(agentBuf.current)) {
+      if (sv.current?.busy && agentBuf.current && sv.current.waveform(agentBuf.current)) {
         let s2 = 0;
         for (let i = 0; i < agentBuf.current.length; i++) s2 += agentBuf.current[i] * agentBuf.current[i];
         agentLevel.current = Math.min(1, Math.sqrt(s2 / agentBuf.current.length) * 6);
@@ -278,9 +283,10 @@ export function useVoice(opts: { onUtterance: (text: string) => void; onBargeIn:
 
   const start = useCallback(async () => {
     setError(null);
-    // must happen inside the click: unlock audio output, start loading the voice
-    kv.current?.unlock();
-    if (engineRef.current === "kokoro") kv.current?.load(modeRef.current);
+    // inside the click: unlock audio output and warm the server voice
+    sv.current?.unlock();
+    void sv.current?.warm();
+    enabled.current = true;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
       const ctx = new AudioContext();
@@ -318,32 +324,36 @@ export function useVoice(opts: { onUtterance: (text: string) => void; onBargeIn:
 
   useEffect(() => () => stop(), [stop]);
 
+  /** Voice mode on/off (call from the mode toggle click so audio can be unlocked). */
+  const setEnabled = useCallback((on: boolean) => {
+    enabled.current = on;
+    if (on) {
+      sv.current?.unlock();
+      void sv.current?.warm();
+    } else {
+      ttsBuf.current = "";
+      sv.current?.stop();
+      window.speechSynthesis?.cancel();
+    }
+  }, []);
   const setEngine = useCallback((e: Engine) => {
     engineRef.current = e;
     setEngineState(e);
-    if (e === "kokoro") {
-      kv.current?.unlock();
-      kv.current?.load(modeRef.current);
-    }
+    sv.current?.unlock();
+    if (e === "server") void sv.current?.warm();
   }, []);
-  const setKokoroMode = useCallback((m: KokoroMode) => {
-    modeRef.current = m;
-    setKokoroModeState(m);
-    kv.current?.unlock();
-    kv.current?.load(m);
-  }, []);
-  const setKokoroVoice = useCallback((v: KokoroVoiceId) => {
-    if (kv.current) kv.current.voice = v;
-    setKokoroVoiceState(v);
+  const setTtsVoice = useCallback((v: ServerVoiceId) => {
+    if (sv.current) sv.current.voice = v;
+    setTtsVoiceState(v);
   }, []);
   /** Speak a short sample (voice picker preview). */
   const preview = useCallback(() => {
-    kv.current?.unlock();
-    const text = "Hi, this is Switchboard. How can I help with your Kiln account today?";
-    if (useKokoro()) kv.current!.speak(text);
-    else if (window.speechSynthesis) window.speechSynthesis.speak(new SpeechSynthesisUtterance(text));
-  }, []);
-  const getAgentWaveform = useCallback((out: Float32Array<ArrayBuffer>) => !!kv.current?.waveform(out), []);
+    sv.current?.unlock();
+    enabled.current = true;
+    stopSpeaking();
+    enqueue("Hi, this is Switchboard. How can I help with your Kiln account today?");
+  }, [enqueue, stopSpeaking]);
+  const getAgentWaveform = useCallback((out: Float32Array<ArrayBuffer>) => !!sv.current?.waveform(out), []);
 
   const getWaveform = useCallback((out: Float32Array<ArrayBuffer>) => {
     const a = audio.current;
@@ -371,11 +381,10 @@ export function useVoice(opts: { onUtterance: (text: string) => void; onBargeIn:
     agentLevel,
     engine,
     setEngine,
-    kokoro,
-    kokoroVoice,
-    setKokoroVoice,
-    kokoroMode,
-    setKokoroMode,
+    setEnabled,
+    tts,
+    ttsVoice,
+    setTtsVoice,
     preview,
   };
 }

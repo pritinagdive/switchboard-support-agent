@@ -7,5 +7,7 @@ const { localEmbed, localRerank, EMBED_MODEL, RERANK_MODEL } = await import("../
 const t0 = Date.now();
 const [v] = await localEmbed(["warm-up"]);
 const [s] = await localRerank("refund window", ["Pro annual charges can be refunded within 14 days."]);
-console.log(`models ready: ${EMBED_MODEL} (${v.length}-d), ${RERANK_MODEL} (score ${s.toFixed(3)}) in ${Date.now() - t0}ms`);
+const { synthesize, KOKORO_MODEL } = await import("../lib/server/tts/kokoro");
+const audio = await synthesize("Ready.", "af_heart");
+console.log(`models ready: ${EMBED_MODEL} (${v.length}-d), ${RERANK_MODEL} (score ${s.toFixed(3)}), ${KOKORO_MODEL} (${audio.samples.length} samples) in ${Date.now() - t0}ms`);
 process.exit(0);

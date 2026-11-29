@@ -89,13 +89,16 @@ export default function Console() {
 
   const switchMode = (m: Channel) => {
     setMode(m);
+    // this click is the user gesture that lets the page play audio
+    voice.setEnabled(m === "voice");
     if (m === "chat" && voice.state !== "off") voice.stop();
   };
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!input.trim()) return;
-    send(input, "chat");
+    // typed while in Voice mode: still a voice turn, so the answer is spoken
+    send(input, mode);
     setInput("");
   };
 
@@ -176,11 +179,9 @@ export default function Console() {
             lastAgentLine={lastSentence}
             engine={voice.engine}
             setEngine={voice.setEngine}
-            kokoro={voice.kokoro}
-            kokoroVoice={voice.kokoroVoice}
-            setKokoroVoice={voice.setKokoroVoice}
-            kokoroMode={voice.kokoroMode}
-            setKokoroMode={voice.setKokoroMode}
+            tts={voice.tts}
+            ttsVoice={voice.ttsVoice}
+            setTtsVoice={voice.setTtsVoice}
             preview={voice.preview}
           />
         )}
@@ -240,7 +241,7 @@ export default function Console() {
             <div className="hint">
               <div className="chips">
                 {["What's your refund policy for Starter?", "I'm locked out — reset my 2FA", "Talk to a human"].map((c) => (
-                  <button key={c} className="chip" onClick={() => send(c, "chat")} disabled={agent.busy}>
+                  <button key={c} className="chip" onClick={() => send(c, mode)} disabled={agent.busy}>
                     {c}
                   </button>
                 ))}
